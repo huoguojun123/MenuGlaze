@@ -1,0 +1,11 @@
+[package]
+name = "menuglaze-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Platform-independent rule engine and menu planner for MenuGlaze"
+
+[dependencies]
+serde = { workspace = true }
+toml = { workspace = true }

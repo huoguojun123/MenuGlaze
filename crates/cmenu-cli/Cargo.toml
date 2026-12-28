@@ -1,0 +1,16 @@
+[package]
+name = "cmenu-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI installer and config checker for MenuGlaze"
+
+[[bin]]
+name = "cmenu"
+path = "src/main.rs"
+
+[dependencies]
+menuglaze-core = { workspace = true }
+menuglaze-shell = { path = "../menuglaze-shell" }
+windows = { workspace = true }

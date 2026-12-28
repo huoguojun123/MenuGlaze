@@ -1,0 +1,18 @@
+[package]
+name = "menuglaze-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Windows COM shell extension for MenuGlaze"
+
+[lib]
+name = "menuglaze_shell"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+menuglaze-core = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+windows = { workspace = true }
+windows-core = "0.62"

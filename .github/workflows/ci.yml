@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable-gnu toolchain
+        run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component rustfmt,clippy
+      - name: Set default toolchain
+        run: rustup default stable-x86_64-pc-windows-gnu
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run tests
+        run: cargo test --workspace
+      - name: Build release
+        run: cargo build --release
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: menuglaze-win-x64
+          path: |
+            target/x86_64-pc-windows-gnu/release/menuglaze_shell.dll
+            target/x86_64-pc-windows-gnu/release/cmenu.exe
