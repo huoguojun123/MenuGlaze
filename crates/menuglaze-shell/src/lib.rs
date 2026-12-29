@@ -3,7 +3,8 @@ pub mod registry;
 
 mod com;
 mod hook;
-mod winmenu;
+mod icons;
+mod lazy;
 
 use std::ffi::c_void;
 use std::path::PathBuf;

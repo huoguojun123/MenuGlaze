@@ -7,8 +7,10 @@ use std::fmt;
 #[derive(Default)]
 pub struct Config {
     pub general: GeneralConfig,
+    pub lazy: LazyConfig,
     pub groups: Vec<GroupConfig>,
     pub rules: Vec<RuleConfig>,
+    pub handlers: Vec<HandlerRuleConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,12 +29,26 @@ impl Default for GeneralConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LazyConfig {
+    /// v0.2 主模式开关：true 时启用懒加载分组模式；false 时完全透传原生菜单（不建分组、不干预）。
+    pub enabled: bool,
+}
+
+impl Default for LazyConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum Position {
-    #[default]
     Top,
+    #[default]
+    AfterOpen,
     Bottom,
 }
 
@@ -45,6 +61,51 @@ pub struct GroupConfig {
     pub parent: Option<String>,
     #[serde(default)]
     pub position: Position,
+    /// 可选图标：内置名（"archive" / "cloud" / "folder" / "link" / "tools" 等，或 "stock:N"）、
+    /// 或外部图标路径（"C:\\icon.ico" / "C:\\app.exe,0"）。
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(Default)]
+pub enum HandlerAction {
+    /// 收纳进指定分组：加入 HKCU Blocked（首屏跳过加载），悬停展开分组时才懒加载执行。
+    #[default]
+    Group,
+    /// 保持原生同步加载（若前面规则命中 Keep 则优先于后面的 Group/Block）。
+    Keep,
+    /// 彻底从日常菜单隐藏（加入 HKCU Blocked，不进懒加载分组；Shift 全量模式仍可见）。
+    Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HandlerRuleConfig {
+    /// 匹配 ContextMenuHandlers 注册子键名（如 "7-Zip"、"AABdzCtx"、"YunShellExt"）或 CLSID 字符串。
+    #[serde(rename = "match")]
+    pub match_expr: String,
+    pub action: HandlerAction,
+    pub group: Option<String>,
+    pub types: Vec<String>,
+    pub exts: Vec<String>,
+    pub ext_match: ExtMatch,
+    pub mode: SelMode,
+}
+
+impl Default for HandlerRuleConfig {
+    fn default() -> Self {
+        Self {
+            match_expr: String::new(),
+            action: HandlerAction::Group,
+            group: None,
+            types: Vec::new(),
+            exts: Vec::new(),
+            ext_match: ExtMatch::Any,
+            mode: SelMode::Any,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +285,41 @@ impl Config {
                 }
             }
             for e in &r.exts {
+                if e.trim().trim_start_matches('.').is_empty() {
+                    errors.push(format!("{label} 的 exts 含空扩展名 `{e}`"));
+                }
+            }
+        }
+
+        for (i, h) in self.handlers.iter().enumerate() {
+            let label = format!("第 {} 条 handler 规则（match='{}'）", i + 1, h.match_expr);
+            if h.match_expr.split('|').all(|s| s.trim().is_empty()) {
+                errors.push(format!("{label} 的 match 不能为空"));
+            }
+            match h.action {
+                HandlerAction::Group => match &h.group {
+                    None => errors.push(format!("{label} 为 action='group'，必须指定 group 字段")),
+                    Some(gid) if !id_to_idx.contains_key(gid.as_str()) => {
+                        errors.push(format!("{label} 引用的目标分组 `{gid}` 不存在"));
+                    }
+                    _ => {}
+                },
+                HandlerAction::Keep | HandlerAction::Block => {
+                    if h.group.is_some() {
+                        errors.push(format!(
+                            "{label} 的 action 为 keep/block，不应设置 group 字段"
+                        ));
+                    }
+                }
+            }
+            for t in &h.types {
+                if !valid_types.contains(&t.as_str()) {
+                    errors.push(format!(
+                        "{label} 的 types 含非法值 `{t}`，可选值为 file / dir / back / drive"
+                    ));
+                }
+            }
+            for e in &h.exts {
                 if e.trim().trim_start_matches('.').is_empty() {
                     errors.push(format!("{label} 的 exts 含空扩展名 `{e}`"));
                 }

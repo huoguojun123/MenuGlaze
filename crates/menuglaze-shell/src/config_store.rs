@@ -1,5 +1,4 @@
-use menuglaze_core::config::parse_and_validate_toml;
-use menuglaze_core::planner::CompiledConfig;
+use menuglaze_core::config::{parse_and_validate_toml, Config};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use windows::core::PCWSTR;
@@ -12,7 +11,7 @@ struct CachedEntry {
     mtime: i64,
     size: u32,
     /// None 表示该版本配置解析/校验失败：在文件再次修改前不再重复读盘解析，也不执行整理。
-    cfg: Option<Arc<CompiledConfig>>,
+    cfg: Option<Arc<Config>>,
 }
 
 static CACHE: RwLock<Option<CachedEntry>> = RwLock::new(None);
@@ -85,7 +84,7 @@ pub fn find_config_path() -> Option<PathBuf> {
 
 /// 每次右键仅做一次文件属性 syscall；内容未变直接返回内存中的 Arc。
 /// 若配置写坏则返回 None（跳过本次整理，沿用原生菜单），并记住该 mtime 避免反复解析坏文件。
-pub fn get_active_config() -> Option<Arc<CompiledConfig>> {
+pub fn get_active_config() -> Option<Arc<Config>> {
     let path = find_config_path()?;
     let (mtime, size) = file_stamp(&path)?;
 
@@ -100,7 +99,7 @@ pub fn get_active_config() -> Option<Arc<CompiledConfig>> {
     let loaded = std::fs::read_to_string(&path)
         .ok()
         .and_then(|txt| parse_and_validate_toml(&txt).ok())
-        .map(|cfg| Arc::new(CompiledConfig::new(&cfg)));
+        .map(Arc::new);
 
     if let Ok(mut guard) = CACHE.write() {
         *guard = Some(CachedEntry {

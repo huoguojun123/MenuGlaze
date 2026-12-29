@@ -1,4 +1,4 @@
-use crate::{config_store, hook};
+use crate::{config_store, lazy};
 use menuglaze_core::context::{SceneContext, SceneKind};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
 use windows::core::{implement, IUnknown, Interface, Ref, GUID, HRESULT};
-use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::Foundation::{HGLOBAL, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{
     IClassFactory, IClassFactory_Impl, IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL,
 };
@@ -15,8 +15,8 @@ use windows::Win32::System::Ole::{ReleaseStgMedium, CF_HDROP};
 use windows::Win32::System::Registry::HKEY;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    DragQueryFileW, IContextMenu, IContextMenu_Impl, IShellExtInit, IShellExtInit_Impl,
-    CMINVOKECOMMANDINFO, HDROP,
+    DragQueryFileW, IContextMenu2_Impl, IContextMenu3, IContextMenu3_Impl, IContextMenu_Impl,
+    ILClone, IShellExtInit, IShellExtInit_Impl, CMINVOKECOMMANDINFO, HDROP,
 };
 use windows::Win32::UI::WindowsAndMessaging::HMENU;
 
@@ -26,12 +26,13 @@ pub fn live_object_count() -> i32 {
     LIVE_OBJECTS.load(Ordering::Acquire)
 }
 
-thread_local! {
-    static LAST_SCENE: RefCell<Option<SceneContext>> = const { RefCell::new(None) };
+#[implement(IShellExtInit, IContextMenu3)]
+struct MenuGlazeCom {
+    scene: RefCell<SceneContext>,
+    pidl_folder: RefCell<lazy::PidlGuard>,
+    pdtobj: RefCell<Option<IDataObject>>,
+    hkey_progid: RefCell<HKEY>,
 }
-
-#[implement(IShellExtInit, IContextMenu)]
-struct MenuGlazeCom;
 
 impl Drop for MenuGlazeCom {
     fn drop(&mut self) {
@@ -42,7 +43,12 @@ impl Drop for MenuGlazeCom {
 impl MenuGlazeCom {
     fn create() -> Self {
         LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
-        Self
+        Self {
+            scene: RefCell::new(SceneContext::back()),
+            pidl_folder: RefCell::new(lazy::PidlGuard(std::ptr::null_mut())),
+            pdtobj: RefCell::new(None),
+            hkey_progid: RefCell::new(HKEY::default()),
+        }
     }
 }
 
@@ -128,12 +134,19 @@ fn compute_scene_context(pdtobj: &Ref<'_, IDataObject>) -> SceneContext {
 impl IShellExtInit_Impl for MenuGlazeCom_Impl {
     fn Initialize(
         &self,
-        _pidlfolder: *const ITEMIDLIST,
+        pidlfolder: *const ITEMIDLIST,
         pdtobj: Ref<'_, IDataObject>,
-        _hkeyprogid: HKEY,
+        hkeyprogid: HKEY,
     ) -> windows::core::Result<()> {
-        let sc = compute_scene_context(&pdtobj);
-        LAST_SCENE.with(|c| *c.borrow_mut() = Some(sc));
+        *self.scene.borrow_mut() = compute_scene_context(&pdtobj);
+        *self.pdtobj.borrow_mut() = pdtobj.as_ref().cloned();
+        *self.hkey_progid.borrow_mut() = hkeyprogid;
+        let cloned_pidl = if pidlfolder.is_null() {
+            std::ptr::null_mut()
+        } else {
+            unsafe { ILClone(pidlfolder) }
+        };
+        *self.pidl_folder.borrow_mut() = lazy::PidlGuard(cloned_pidl);
         Ok(())
     }
 }
@@ -142,40 +155,62 @@ impl IContextMenu_Impl for MenuGlazeCom_Impl {
     fn QueryContextMenu(
         &self,
         hmenu: HMENU,
-        _indexmenu: u32,
-        _idcmdfirst: u32,
-        _idcmdlast: u32,
-        _uflags: u32,
+        indexmenu: u32,
+        idcmdfirst: u32,
+        idcmdlast: u32,
+        uflags: u32,
     ) -> HRESULT {
-        if let Some(cfg) = config_store::get_active_config() {
-            if cfg.enabled {
-                let scene = LAST_SCENE
-                    .with(|c| c.borrow_mut().take())
-                    .unwrap_or_else(SceneContext::back);
-                hook::install_context_menu_hook(hmenu, cfg, scene);
-            }
+        let Some(cfg) = config_store::get_active_config() else {
+            return HRESULT(0);
+        };
+        if !cfg.general.enabled || !cfg.lazy.enabled {
+            return HRESULT(0);
         }
-        // 插入 0 个命令项并返回偏移 0：不占命令 ID，原有命令仍由 Explorer 原生执行
-        HRESULT(0)
+        let scene = self.scene.borrow().clone();
+        let pidl_ptr = self.pidl_folder.borrow().0 as *const ITEMIDLIST;
+        let pdtobj = self.pdtobj.borrow().clone();
+        let hkey = *self.hkey_progid.borrow();
+        lazy::query_context_menu(
+            hmenu, indexmenu, idcmdfirst, idcmdlast, uflags, cfg, scene, pidl_ptr, pdtobj, hkey,
+        )
     }
 
-    fn InvokeCommand(&self, _pici: *const CMINVOKECOMMANDINFO) -> windows::core::Result<()> {
-        Err(windows::core::Error::from_hresult(HRESULT(
-            0x80070057u32 as i32,
-        )))
+    fn InvokeCommand(&self, pici: *const CMINVOKECOMMANDINFO) -> windows::core::Result<()> {
+        lazy::invoke_command(pici)
     }
 
     fn GetCommandString(
         &self,
-        _idcmd: usize,
-        _utype: u32,
-        _preserved: *const u32,
-        _pszname: windows::core::PSTR,
-        _cchmax: u32,
+        idcmd: usize,
+        utype: u32,
+        preserved: *const u32,
+        pszname: windows::core::PSTR,
+        cchmax: u32,
     ) -> windows::core::Result<()> {
-        Err(windows::core::Error::from_hresult(HRESULT(
-            0x80070057u32 as i32,
-        )))
+        lazy::get_command_string(idcmd, utype, preserved, pszname, cchmax)
+    }
+}
+
+impl IContextMenu2_Impl for MenuGlazeCom_Impl {
+    fn HandleMenuMsg(
+        &self,
+        umsg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> windows::core::Result<()> {
+        lazy::handle_menu_msg(umsg, wparam, lparam)
+    }
+}
+
+impl IContextMenu3_Impl for MenuGlazeCom_Impl {
+    fn HandleMenuMsg2(
+        &self,
+        umsg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        plresult: *mut LRESULT,
+    ) -> windows::core::Result<()> {
+        lazy::handle_menu_msg2(umsg, wparam, lparam, plresult)
     }
 }
 
@@ -220,7 +255,7 @@ impl IClassFactory_Impl for FactoryCom_Impl {
         }
         unsafe { *ppvobject = std::ptr::null_mut() };
 
-        let obj: IContextMenu = MenuGlazeCom::create().into();
+        let obj: IContextMenu3 = MenuGlazeCom::create().into();
         let unk: IUnknown = obj.cast()?;
         let hr = unsafe { query_interface_raw(&unk, riid, ppvobject) };
         if hr.is_ok() {

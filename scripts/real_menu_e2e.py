@@ -1,30 +1,26 @@
 # -*- coding: utf-8 -*-
 """
-MenuGlaze 真实系统右键菜单端到端测试（不重启 Explorer、不干扰 Arke / DeskGlaze）。
+MenuGlaze v0.2「懒加载秒弹 + 美化分组」真实 Shell 右键菜单端到端测试（不干扰 Arke / DeskGlaze）。
 
-原理：
-1. 通过 Shell 原生接口（SHCreateItemFromParsingName / IShellItem::BindToHandler）获取指定文件
-   在 Windows 资源管理器里**真实的 IContextMenu 与 IDataObject**（含本机已安装的 7-Zip、
-   Bandizip、百度网盘、夸克网盘、阿里云盘等所有第三方 Shell 扩展项）。
-2. 先由原生 Shell IContextMenu::QueryContextMenu 填充菜单，记录原始结构与全部命令 ID。
-3. 再从 HKCU 注册表 CoCreateInstance 加载 MenuGlaze 的 IContextMenu，走真实 TrackPopupMenuEx
-   弹出（触发 WM_INITMENUPOPUP 钩子就地整理），截屏并断言：
-   - 普通模式：出现配置的收纳分组，原生命令 ID 多重集合 100% 保留（一个不少）。
-   - Shift 模式：结构与普通模式的「未整理基线」完全一致（100% 透传）。
-
-用法：
-    python scripts/real_menu_e2e.py
-前提：
-    已执行 cmenu install（写入 HKCU 注册表），并准备好测试用的 zip 文件路径。
+验证内容：
+1. HKCU Blocked 生效后，新进程中原生 Shell 首屏菜单已不再包含被收纳的第三方扩展（首屏跳过其 DLL 加载）。
+2. MenuGlaze QueryContextMenu 插入带图标（hbmpItem 非空）、带独立分隔线的分组项，位置不抢「打开」，且此时分组子菜单为空（真懒加载）。
+3. 模拟 WM_INITMENUPOPUP 触发会话钩子后，分组子菜单现场加载出真实的 7-Zip / Bandizip / 网盘等条目；
+   并通过 GetCommandString 验证命令 ID 区间路由与转发正常。
+4. Shift 模式下不建分组，同步把被 Blocked 跳过的扩展加载回顶层。
+5. `cmenu uninstall` 只删除 MenuGlaze 托管的 Blocked 值，不碰用户原有 Blocked 值；随后重新 install 恢复可用状态。
 """
 import collections
 import ctypes
 import ctypes.wintypes as wt
 from ctypes import byref, c_void_p
+import json
 import struct
+import subprocess
 import threading
 import time
 from pathlib import Path
+import winreg
 
 ole32 = ctypes.OleDLL("ole32")
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -37,9 +33,27 @@ ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
 MG_CLSID = (0x49356C7A, 0x23F9, 0x4E77, (0xB2, 0x7C, 0x54, 0x9D, 0x78, 0x30, 0xAA, 0x46))
 IID_ISHELLEXTINIT = (0x000214E8, 0x0000, 0x0000, (0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46))
 IID_ICONTEXTMENU = (0x000214E4, 0x0000, 0x0000, (0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46))
+IID_ICONTEXTMENU2 = (0x000214F4, 0x0000, 0x0000, (0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46))
+IID_ICONTEXTMENU3 = (0xBCFCE0A0, 0xEC17, 0x11D0, (0x8D, 0x10, 0x00, 0xA0, 0xC9, 0x0F, 0x27, 0x19))
 IID_IDATAOBJECT = (0x0000010E, 0x0000, 0x0000, (0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46))
 IID_ISHELLITEM = (0x43826D1E, 0xE718, 0x42EE, (0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE))
 BHID_SFUIOBJECT = (0x3981E225, 0xF559, 0x11D3, (0x8E, 0x3A, 0x00, 0xC0, 0x4F, 0x68, 0x37, 0xD5))
+
+WM_INITMENUPOPUP = 0x0117
+MIIM_ID = 0x0002
+MIIM_STATE = 0x0001
+MIIM_FTYPE = 0x0100
+MIIM_STRING = 0x0040
+MIIM_SUBMENU = 0x0004
+MIIM_BITMAP = 0x0080
+MFS_DEFAULT = 0x1000
+MFT_SEPARATOR = 0x0800
+
+MG_INSTALL_DIR = Path(r"D:\Apps\MenuGlaze")
+CMENU_EXE = MG_INSTALL_DIR / "cmenu.exe"
+BLOCKED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked"
+MG_SETTINGS_KEY = r"Software\MenuGlaze"
+MG_ICMD_FIRST = 0x4000
 
 
 class GUID(ctypes.Structure):
@@ -48,6 +62,23 @@ class GUID(ctypes.Structure):
         ("d2", ctypes.c_ushort),
         ("d3", ctypes.c_ushort),
         ("d4", ctypes.c_ubyte * 8),
+    ]
+
+
+class MENUITEMINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.UINT),
+        ("fMask", wt.UINT),
+        ("fType", wt.UINT),
+        ("fState", wt.UINT),
+        ("wID", wt.UINT),
+        ("hSubMenu", wt.HMENU),
+        ("hbmpChecked", wt.HBITMAP),
+        ("hbmpUnchecked", wt.HBITMAP),
+        ("dwItemData", ctypes.c_size_t),
+        ("dwTypeData", wt.LPWSTR),
+        ("cch", wt.UINT),
+        ("hbmpItem", wt.HBITMAP),
     ]
 
 
@@ -70,66 +101,37 @@ def vcall(this, index, restype, arg_types, *args):
     return proto(vtbl[index])(this, *args)
 
 
-class MENUITEMINFOW(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wt.UINT),
-        ("fMask", wt.UINT),
-        ("fType", wt.UINT),
-        ("fState", wt.UINT),
-        ("wID", wt.UINT),
-        ("hSubMenu", wt.HMENU),
-        ("hbmpChecked", wt.HBITMAP),
-        ("hbmpUnchecked", wt.HBITMAP),
-        ("dwItemData", ctypes.c_size_t),
-        ("dwTypeData", wt.LPWSTR),
-        ("cch", wt.UINT),
-        ("hbmpItem", wt.HBITMAP),
-    ]
+def qi(ptr, iid_tuple):
+    iid = guid_obj(iid_tuple)
+    out = c_void_p()
+    hr = vcall(ptr, 0, ctypes.c_long, [c_void_p, c_void_p], byref(iid), byref(out))
+    return ctypes.c_long(hr).value, out
 
 
-def get_item_info(hmenu, pos):
-    mii = MENUITEMINFOW()
-    mii.cbSize = ctypes.sizeof(MENUITEMINFOW)
-    mii.fMask = 0x2 | 0x40 | 0x4  # MIIM_ID | MIIM_STRING | MIIM_SUBMENU
-    if not user32.GetMenuItemInfoW(c_void_p(hmenu), pos, True, byref(mii)):
-        return None
-    length = mii.cch
-    buf = ctypes.create_unicode_buffer(length + 1)
-    mii.cch = length + 1
-    mii.dwTypeData = ctypes.cast(buf, wt.LPWSTR)
-    user32.GetMenuItemInfoW(c_void_p(hmenu), pos, True, byref(mii))
-    sub_val = int(mii.hSubMenu) if mii.hSubMenu else 0
-    # 分隔线（MIIM_TYPE 且 fType & MFT_SEPARATOR）单独标记，避免空文本干扰结构比对
-    is_sep = False
-    mii2 = MENUITEMINFOW()
-    mii2.cbSize = ctypes.sizeof(MENUITEMINFOW)
-    mii2.fMask = 0x1  # MIIM_TYPE
-    if user32.GetMenuItemInfoW(c_void_p(hmenu), pos, True, byref(mii2)):
-        is_sep = bool(mii2.fType & 0x800)
-    return (mii.wID, buf.value, sub_val, is_sep)
+def get_blocked_values():
+    vals = {}
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, BLOCKED_KEY) as k:
+            i = 0
+            while True:
+                try:
+                    name, data, _ = winreg.EnumValue(k, i)
+                    vals[name.upper()] = data
+                    i += 1
+                except OSError:
+                    break
+    except OSError:
+        pass
+    return vals
 
 
-def dump_menu(hmenu, depth=0):
-    n = user32.GetMenuItemCount(c_void_p(hmenu))
-    rows = []
-    for i in range(n):
-        info = get_item_info(hmenu, i)
-        if info is None:
-            continue
-        cid, title, sub, is_sep = info
-        rows.append((depth, cid, title, is_sep))
-        if sub:
-            rows.extend(dump_menu(sub, depth + 1))
-    return rows
-
-
-def command_id_multiset(rows):
-    # wID=0 常用于第三方自绘项/无命令占位项，排除后统计非零命令 ID 多重集合
-    return collections.Counter(cid for (_, cid, _, _) in rows if cid != 0)
-
-
-def non_sep_shape(rows):
-    return [(d, cid, t) for (d, cid, t, sep) in rows if not sep and t]
+def get_managed_ledger():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, MG_SETTINGS_KEY) as k:
+            s = winreg.QueryValueEx(k, "ManagedBlocked")[0]
+            return {x.strip().upper() for x in s.split(";") if x.strip()}
+    except OSError:
+        return set()
 
 
 shell32.SHCreateItemFromParsingName.argtypes = [wt.LPCWSTR, c_void_p, c_void_p, ctypes.POINTER(c_void_p)]
@@ -137,13 +139,13 @@ shell32.SHCreateItemFromParsingName.restype = ctypes.c_long
 shell32.ILCreateFromPathW.argtypes = [wt.LPCWSTR]
 shell32.ILCreateFromPathW.restype = c_void_p
 shell32.ILFree.argtypes = [c_void_p]
+user32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.SendMessageW.restype = ctypes.c_long
 
 
 def get_shell_objects(file_path):
-    """通过 IShellItem::BindToHandler(BHID_SFUIObject) 获取真实 IContextMenu、IDataObject 与父目录 PIDL。"""
     iid_si = guid_obj(IID_ISHELLITEM)
     bhid = guid_obj(BHID_SFUIOBJECT)
-
     psi = c_void_p()
     hr = shell32.SHCreateItemFromParsingName(str(file_path), None, byref(iid_si), byref(psi))
     assert hr == 0 and psi.value, f"SHCreateItemFromParsingName failed: {hr_str(hr)}"
@@ -161,36 +163,66 @@ def get_shell_objects(file_path):
 
     icm = bind_uio(IID_ICONTEXTMENU)
     ido = bind_uio(IID_IDATAOBJECT)
-
-    # IShellExtInit::Initialize 第一个参数为包含文件的目录 PIDL
     pidl_folder = shell32.ILCreateFromPathW(str(Path(file_path).parent))
-    assert pidl_folder, "ILCreateFromPathW 失败"
+    assert pidl_folder
     return pidl_folder, icm, ido, psi
 
 
 def build_native_menu(icm_ptr):
     hmenu = user32.CreatePopupMenu()
-    assert hmenu
+    t0 = time.perf_counter()
     hr = vcall(
         icm_ptr, 3, ctypes.c_long,
-        [ctypes.c_void_p, wt.UINT, wt.UINT, wt.UINT, wt.UINT],
-        c_void_p(hmenu), 0, 1, 0x7FFF, 0,  # CMF_NORMAL
+        [c_void_p, wt.UINT, wt.UINT, wt.UINT, wt.UINT],
+        c_void_p(hmenu), 0, 1, 0x3FFF, 0,
     )
-    hr_val = ctypes.c_long(hr).value
-    # IContextMenu::QueryContextMenu 成功时返回已插入最大命令偏移（>=0）
-    assert hr_val >= 0, f"Shell QueryContextMenu failed: {hr_str(hr_val)}"
-    return hmenu
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert ctypes.c_long(hr).value >= 0, f"Shell QueryContextMenu failed: {hr_str(hr)}"
+    return hmenu, dt_ms
 
 
-def create_mg_contextmenu(file_pidls):
-    clsid_g = guid_obj(MG_CLSID)
-    iid_init = guid_obj(IID_ISHELLEXTINIT)
-    obj = c_void_p()
-    hr = ole32.CoCreateInstance(byref(clsid_g), None, 1, byref(iid_init), byref(obj))
-    assert hr == 0, f"MenuGlaze CoCreateInstance failed: {hr_str(hr)}"
+def get_item_info(hmenu, pos):
+    mii = MENUITEMINFOW()
+    mii.cbSize = ctypes.sizeof(MENUITEMINFOW)
+    mii.fMask = MIIM_ID | MIIM_STRING | MIIM_SUBMENU | MIIM_BITMAP | MIIM_FTYPE | MIIM_STATE
+    if not user32.GetMenuItemInfoW(c_void_p(hmenu), pos, True, byref(mii)):
+        return None
+    length = mii.cch
+    buf = ctypes.create_unicode_buffer(length + 1)
+    mii.cch = length + 1
+    mii.dwTypeData = ctypes.cast(buf, wt.LPWSTR)
+    user32.GetMenuItemInfoW(c_void_p(hmenu), pos, True, byref(mii))
+    return {
+        "pos": pos,
+        "wID": mii.wID,
+        "title": buf.value or "",
+        "sub": int(mii.hSubMenu) if mii.hSubMenu else 0,
+        "bmp": int(mii.hbmpItem) if mii.hbmpItem else 0,
+        "is_sep": bool(mii.fType & MFT_SEPARATOR),
+        "default": bool(mii.fState & MFS_DEFAULT),
+    }
 
-    # 真实 IDataObject 与 PIDL 已在 get_shell_objects 中获取，此处由调用方传入并 Initialize
-    return obj
+
+def dump_items(hmenu, depth=0):
+    n = user32.GetMenuItemCount(c_void_p(hmenu))
+    rows = []
+    for i in range(n):
+        info = get_item_info(hmenu, i)
+        if info is None:
+            continue
+        rows.append((depth, info))
+        if info["sub"] and not info["is_sep"]:
+            rows.extend(dump_items(info["sub"], depth + 1))
+    return rows
+
+
+def find_group_top(hmenu, title):
+    n = user32.GetMenuItemCount(c_void_p(hmenu))
+    for i in range(n):
+        info = get_item_info(hmenu, i)
+        if info and info["title"] == title:
+            return info
+    return None
 
 
 def screenshot_window(hwnd, out_path):
@@ -218,13 +250,12 @@ def screenshot_window(hwnd, out_path):
     return (rc.left, rc.top, w, h)
 
 
-def popup_and_capture(hmenu, out_path, hold_shift=False):
+def popup_and_capture(hmenu, out_path):
     hwnd = user32.CreateWindowExW(0, "Static", "mg_e2e_popup", 0, 100, 100, 10, 10, None, None, None, None)
-    state = {"done": False, "shot": False, "menus": []}
+    state = {"done": False, "shot": False}
 
     def watcher():
-        deadline = time.time() + 25
-        # 等菜单窗口真正可见后截屏，然后发 Esc 关闭
+        deadline = time.time() + 20
         while time.time() < deadline and not state["done"]:
             found = []
 
@@ -238,7 +269,7 @@ def popup_and_capture(hmenu, out_path, hold_shift=False):
 
             user32.EnumWindows(cb, 0)
             if found and not state["shot"]:
-                time.sleep(0.5)  # 等菜单绘制稳定
+                time.sleep(0.6)  # 等待图标与子项绘制稳定
                 state["shot"] = True
                 state["rect"] = screenshot_window(found[0], out_path)
             if state["shot"]:
@@ -250,156 +281,208 @@ def popup_and_capture(hmenu, out_path, hold_shift=False):
 
     t = threading.Thread(target=watcher, daemon=True)
     t.start()
-    if hold_shift:
-        # 真实按住物理 Shift（keybd_event 注入系统输入流），TrackPopupMenuEx 模态循环同步键状态后即为按下
-        user32.keybd_event(0x10, 0x2A, 0, 0)
-        time.sleep(0.15)
-    try:
-        cmd = user32.TrackPopupMenuEx(c_void_p(hmenu), 0x0100, 300, 300, hwnd, None)  # TPM_RETURNCMD
-    finally:
-        if hold_shift:
-            user32.keybd_event(0x10, 0x2A, 2, 0)
+    user32.TrackPopupMenuEx(c_void_p(hmenu), 0x0100, 300, 300, hwnd, None)  # TPM_RETURNCMD
     state["done"] = True
     t.join(timeout=3)
     user32.DestroyWindow(c_void_p(hwnd))
     assert state["shot"], "菜单未及时弹出或截屏超时"
-    return cmd, state.get("rect")
-
-
-def set_thread_shift(pressed):
-    """通过投递并取回线程队列的 Shift 消息，精确设置本线程 GetKeyState(VK_SHIFT)。"""
-    msg = wt.MSG()
-    tid = kernel32.GetCurrentThreadId()
-    vk = 0x10
-    msg_id = 0x0100 if pressed else 0x0101
-    lparam = 0x002A0001 if pressed else 0xC02A0001
-    user32.PostThreadMessageW(tid, msg_id, vk, lparam)
-    for _ in range(50):
-        ok = user32.PeekMessageW(byref(msg), None, msg_id, msg_id, 1)  # PM_REMOVE
-        if ok:
-            break
-        time.sleep(0.01)
-    time.sleep(0.05)
-    st = user32.GetKeyState(vk)
-    print(f"线程内 GetKeyState(VK_SHIFT) = 0x{st & 0xFFFF:04X}（期望 {'<0x8000 按下' if pressed else '>=0x8000 松开'}）")
-    assert ((st & 0x8000) != 0) == pressed, "GetKeyState(VK_SHIFT) 状态设置失败"
+    return state.get("rect")
 
 
 def main():
+    # ---------- 0. Blocked 快照与账本一致性 ----------
+    blocked_before = get_blocked_values()
+    ledger_before = get_managed_ledger()
+    print(f"当前 HKCU Blocked 共 {len(blocked_before)} 项，MenuGlaze 账本记录 {len(ledger_before)} 项")
+    assert ledger_before and ledger_before.issubset(set(blocked_before)), "Blocked 账本与注册表不一致，请先运行 cmenu install"
+    user_original_blocked = set(blocked_before) - ledger_before
+    print(f"用户原有（非 MenuGlaze 管理）Blocked 项：{len(user_original_blocked)} 个 -> {sorted(user_original_blocked)}")
+
     test_dir = Path(r"D:\mg_e2e_test")
     test_dir.mkdir(parents=True, exist_ok=True)
     sample = test_dir / "sample-archive.zip"
     sample.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
-    out_normal = str(Path.home() / "AppData" / "Local" / "Temp" / "mg_real_normal.bmp")
-    out_shift = str(Path.home() / "AppData" / "Local" / "Temp" / "mg_real_shift.bmp")
+    temp_dir = Path.home() / "AppData" / "Local" / "Temp"
+    shot_root = str(temp_dir / "mg_v2_root.bmp")
+    shot_group = str(temp_dir / "mg_v2_compress_submenu.bmp")
+    shot_shift = str(temp_dir / "mg_v2_shift.bmp")
 
     pidl_folder, icm, ido, keepalive_psi = get_shell_objects(sample)
-    print("已获取真实 Shell IContextMenu 与 IDataObject")
-
-    # ---------- 1. 未整理基线（用于 Shift 100% 透传对比） ----------
-    hmenu_base = build_native_menu(icm)
-    rows_base = dump_menu(hmenu_base)
-    base_shape = non_sep_shape(rows_base)
-    base_ids = command_id_multiset(rows_base)
-    top_base = [t for (d, cid, t, sep) in rows_base if d == 0 and not sep and t]
-    print(f"原生基线：顶层非分隔项 {len(top_base)} 个，总条目（含子菜单）{len(rows_base)} 个")
-    print("原生顶层条目预览:", top_base[:25])
+    hmenu_base, base_ms = build_native_menu(icm)
+    rows_base = dump_items(hmenu_base)
+    top_base = [it["title"] for d, it in rows_base if d == 0 and not it["is_sep"] and it["title"]]
+    print(f"\n[1] 原生首屏菜单（Blocked 生效的新进程）：QueryContextMenu 耗时 {base_ms:.1f} ms，顶层非分隔项 {len(top_base)} 个")
+    print("首屏顶层预览:", top_base[:22])
+    has_7z_top = any("7-zip" in t.lower() for t in top_base)
+    has_bdz_top = any("bandizip" in t.lower() or "压缩" == t for t in top_base)
+    assert not has_7z_top, "7-Zip 仍出现在 Blocked 后的首屏顶层！"
     user32.DestroyMenu(c_void_p(hmenu_base))
 
-    mg_obj = create_mg_contextmenu(pidl_folder)
-    iid_icm = guid_obj(IID_ICONTEXTMENU)
-    mg_icm = c_void_p()
-    hr = vcall(mg_obj.value, 0, ctypes.c_long, [c_void_p, c_void_p], byref(iid_icm), byref(mg_icm))
-    assert ctypes.c_long(hr).value == 0, "MenuGlaze QueryInterface(IContextMenu) 失败"
+    # ---------- 1. MenuGlaze COM 接口与 QI 链 ----------
+    mg_clsid_g = guid_obj(MG_CLSID)
+    iid_init = guid_obj(IID_ISHELLEXTINIT)
+    mg_obj = c_void_p()
+    hr = ole32.CoCreateInstance(byref(mg_clsid_g), None, 1, byref(iid_init), byref(mg_obj))
+    assert hr == 0, f"MenuGlaze CoCreateInstance failed: {hr_str(hr)}"
+    mg_init_ptr = mg_obj.value
+    hr_icm, mg_icm = qi(mg_init_ptr, IID_ICONTEXTMENU)
+    hr_icm2, mg_icm2 = qi(mg_init_ptr, IID_ICONTEXTMENU2)
+    hr_icm3, mg_icm3 = qi(mg_init_ptr, IID_ICONTEXTMENU3)
+    assert hr_icm == 0 and hr_icm2 == 0 and hr_icm3 == 0, f"QI 链不完整: {hr_icm:x} {hr_icm2:x} {hr_icm3:x}"
+    mg_icm_ptr = mg_icm.value
+    print(f"[2] MenuGlaze QI 链完整：IContextMenu / IContextMenu2 / IContextMenu3 均可用")
 
-    # ---------- 2. 普通模式：真实菜单经 MenuGlaze 整理 ----------
-    hmenu_normal = build_native_menu(icm)
-    count_before = user32.GetMenuItemCount(c_void_p(hmenu_normal))
-    set_thread_shift(False)
-
-    # Initialize(pidlFolder, pdtobj, hkeyProgID)
-    hr = vcall(
-        mg_obj.value, 3, ctypes.c_long,
-        [c_void_p, c_void_p, c_void_p],
+    # ---------- 2. 普通懒加载模式 ----------
+    hmenu_normal, _ = build_native_menu(icm)
+    hr_init = vcall(
+        mg_init_ptr, 3, ctypes.c_long, [c_void_p, c_void_p, c_void_p],
         c_void_p(pidl_folder), c_void_p(ido), None,
     )
-    assert ctypes.c_long(hr).value == 0, f"MenuGlaze Initialize 失败: {hr_str(ctypes.c_long(hr).value)}"
+    assert ctypes.c_long(hr_init).value == 0
 
-    icm_hr = ctypes.c_long(
+    qcm_hr = ctypes.c_long(
         vcall(
-            mg_icm.value, 3, ctypes.c_long,
+            mg_icm_ptr, 3, ctypes.c_long,
             [c_void_p, wt.UINT, wt.UINT, wt.UINT, wt.UINT],
-            c_void_p(hmenu_normal), 0, 0x4000, 0x7FFF, 0,
+            c_void_p(hmenu_normal), 0, MG_ICMD_FIRST, 0x7FFF, 0,
         )
     ).value
-    count_after_qcm = user32.GetMenuItemCount(c_void_p(hmenu_normal))
-    print(f"MenuGlaze QueryContextMenu 返回 {icm_hr}，顶层项数 {count_before} -> {count_after_qcm}（铁律：0 新项、返回偏移 0）")
-    assert icm_hr == 0 and count_after_qcm == count_before
+    print(f"MenuGlaze QueryContextMenu 返回预留命令偏移 = {qcm_hr}")
+    assert qcm_hr > 0, "懒加载分组模式应预留非零命令 ID 区间"
 
-    # 同一个 HMENU 在弹出前后的非零命令 ID 多重集合对比，避免跨 QueryContextMenu 动态 ID 差异干扰
-    pre_popup_ids = command_id_multiset(dump_menu(hmenu_normal))
-    cmd, rect = popup_and_capture(hmenu_normal, out_normal)
-    print(f"TrackPopupMenuEx 关闭返回 {cmd}，截屏区域 {rect} -> {out_normal}")
-    rows_normal = dump_menu(hmenu_normal)
-    ids_normal = command_id_multiset(rows_normal)
-    lost_ids = pre_popup_ids - ids_normal
-    assert not lost_ids, f"MenuGlaze 丢失原生命令 ID: {lost_ids}"
-    top_normal = [t for (d, cid, t, sep) in rows_normal if d == 0 and not sep and t]
-    print("\n---- MenuGlaze 整理后顶层菜单结构 ----")
-    for t in top_normal:
-        print("  -", t)
-    for group in ("压缩与解压", "网盘与分享"):
-        assert group in top_normal, f"未出现分组「{group}」：{top_normal}"
+    g_compress = find_group_top(hmenu_normal, "压缩与解压")
+    g_cloud = find_group_top(hmenu_normal, "网盘与分享")
+    assert g_compress and g_cloud, "未找到预期分组项"
+    assert g_compress["sub"] and g_cloud["sub"], "分组项缺少子菜单句柄"
+    assert g_compress["bmp"] != 0 and g_cloud["bmp"] != 0, f"分组图标 hbmpItem 为空: {g_compress['bmp']}, {g_cloud['bmp']}"
 
-    print("\n---- 分组内部收纳的真实条目 ----")
-    for i, (d, cid, t, sep) in enumerate(rows_normal):
-        if d == 0 and t in ("压缩与解压", "网盘与分享"):
-            print(f"[{t}]")
-            j = i + 1
-            while j < len(rows_normal) and rows_normal[j][0] > d:
-                if not rows_normal[j][3] and rows_normal[j][2]:
-                    print("   " + "  " * (rows_normal[j][0] - 1) + f"- {rows_normal[j][2]}")
-                j += 1
-    user32.DestroyMenu(c_void_p(hmenu_normal))
+    # 检查位置：不抢索引 0 的「打开」位置，且紧跟在打开区之后
+    n_top = user32.GetMenuItemCount(c_void_p(hmenu_normal))
+    top_seq = []
+    for i in range(n_top):
+        it = get_item_info(hmenu_normal, i)
+        top_seq.append(("---" if it["is_sep"] else (it["title"] or f"#{it['wID']}")))
+    print("首屏整理后顶层顺序：")
+    for i, t in enumerate(top_seq):
+        print(f"  {i:2d}. {t}")
+    comp_pos = next(i for i in range(n_top) if (get_item_info(hmenu_normal, i) or {}).get("title") == "压缩与解压")
+    assert comp_pos > 0, "分组不应硬塞在菜单第 0 位"
+    assert user32.GetMenuItemCount(c_void_p(g_compress["sub"])) == 0, "展开前压缩分组子菜单应为空（懒加载）"
+    assert user32.GetMenuItemCount(c_void_p(g_cloud["sub"])) == 0, "展开前网盘分组子菜单应为空（懒加载）"
+    print(f"[3] 分组带图标（bmp={g_compress['bmp']}, {g_cloud['bmp']}）、位于索引 {comp_pos}、展开前子菜单为空（真懒加载）")
 
-    # ---------- 3. Shift 模式：100% 原生透传 ----------
-    time.sleep(0.5)
-    hmenu_shift = build_native_menu(icm)
-    set_thread_shift(False)
-    hr = vcall(
-        mg_obj.value, 3, ctypes.c_long,
-        [c_void_p, c_void_p, c_void_p],
-        c_void_p(pidl_folder), c_void_p(ido), None,
-    )
-    assert ctypes.c_long(hr).value == 0
-    icm_hr2 = ctypes.c_long(
-        vcall(
-            mg_icm.value, 3, ctypes.c_long,
-            [c_void_p, wt.UINT, wt.UINT, wt.UINT, wt.UINT],
-            c_void_p(hmenu_shift), 0, 0x4000, 0x7FFF, 0,
-        )
-    ).value
-    assert icm_hr2 == 0
-    pre_shift_ids = command_id_multiset(dump_menu(hmenu_shift))
-    pre_shift_top = [t for (d, cid, t, sep) in dump_menu(hmenu_shift) if d == 0 and not sep and t]
-    cmd2, rect2 = popup_and_capture(hmenu_shift, out_shift, hold_shift=True)
-    print(f"\nShift TrackPopupMenuEx 关闭返回 {cmd2}，截屏区域 {rect2} -> {out_shift}")
-    rows_shift = dump_menu(hmenu_shift)
-    ids_shift = command_id_multiset(rows_shift)
-    top_shift = [t for (d, cid, t, sep) in rows_shift if d == 0 and not sep and t]
-    assert "压缩与解压" not in top_shift and "网盘与分享" not in top_shift, f"Shift 未完全透传：{top_shift}"
-    assert top_shift == pre_shift_top, f"Shift 模式下顶层顺序或标题被改动：\n前: {pre_shift_top}\n后: {top_shift}"
-    assert not (pre_shift_ids - ids_shift), "Shift 模式下丢失了非零命令 ID"
+    # 通过 SendMessage 触发 WM_INITMENUPOPUP -> 经过 WH_CALLWNDPROC 钩子懒加载
+    hwnd_msg = user32.CreateWindowExW(0, "Static", "mg_msg", 0, 0, 0, 10, 10, None, None, None, None)
+    t0 = time.perf_counter()
+    user32.SendMessageW(hwnd_msg, WM_INITMENUPOPUP, g_compress["sub"], 0)
+    t_compress_ms = (time.perf_counter() - t0) * 1000.0
+    user32.SendMessageW(hwnd_msg, WM_INITMENUPOPUP, g_cloud["sub"], 0)
+    user32.DestroyWindow(hwnd_msg)
+
+    comp_cnt = user32.GetMenuItemCount(c_void_p(g_compress["sub"]))
+    cloud_cnt = user32.GetMenuItemCount(c_void_p(g_cloud["sub"]))
+    print(f"[4] 首次展开懒加载：压缩子菜单 {comp_cnt} 项（耗时 {t_compress_ms:.1f} ms），网盘子菜单 {cloud_cnt} 项")
+    assert comp_cnt > 0 and cloud_cnt > 0, "懒加载展开后子菜单仍为空！"
+
+    comp_rows = dump_items(g_compress["sub"])
+    cloud_rows = dump_items(g_cloud["sub"])
+    comp_titles = [it["title"] for _, it in comp_rows if it["title"]]
+    cloud_titles = [it["title"] for _, it in cloud_rows if it["title"]]
+    print("压缩与解压子菜单内容预览:", comp_titles[:16])
+    print("网盘与分享子菜单内容预览:", cloud_titles[:16])
+    assert any("7-zip" in t.lower() for t in comp_titles), "压缩分组中未懒加载出 7-Zip 条目"
+
+    # 命令 ID 区间与 GetCommandString 转发验证（非破坏性验证命令路由命中正确 handler）
+    # 注意：带子菜单的父容器项（如 Bandizip(&B)）不是可执行命令，Bandizip 会给它填内部非命令 ID，需排除。
+    sample_wids = [
+        it["wID"] for d, it in comp_rows
+        if it["wID"] != 0 and not it["sub"] and MG_ICMD_FIRST <= it["wID"] < MG_ICMD_FIRST + qcm_hr
+    ]
+    print(f"压缩分组内预留区间可执行叶子命令 ID 样本: {sample_wids[:8]}")
+    assert sample_wids, "压缩分组懒加载出的叶子命令应落在预留命令 ID 区间内"
+    ok_strings = 0
+    tried_strings = []
+    for wid in sample_wids[:12]:
+        local_off = wid - MG_ICMD_FIRST
+        buf_a = ctypes.create_string_buffer(256)
+        hr_a = ctypes.c_long(
+            vcall(mg_icm_ptr, 5, ctypes.c_long, [ctypes.c_size_t, wt.UINT, c_void_p, c_void_p, wt.UINT],
+                  local_off, 0, None, buf_a, 256)  # GCS_VERBA=0
+        ).value
+        s = buf_a.value.decode("mbcs", errors="ignore") if hr_a == 0 else ""
+        if s:
+            ok_strings += 1
+            tried_strings.append((wid, local_off, s))
+    print(f"GetCommandString 路由验证：前 {min(12, len(sample_wids))} 个命令中成功取回 {ok_strings} 个动词字符串 -> {tried_strings[:5]}")
+    assert ok_strings > 0, "GetCommandString 转发未能从任何第三方 handler 取回动词字符串，命令路由可能失效"
+
+    rect1 = popup_and_capture(hmenu_normal, shot_root)
+    print(f"根菜单截屏已保存: {shot_root} {rect1}")
+    rect2 = popup_and_capture(g_compress["sub"], shot_group)
+    print(f"压缩分组展开内容截屏已保存: {shot_group} {rect2}")
+
+    # 非零命令 ID 零丢失核对（懒加载填充后，子菜单内 ID 保留）
+    post_ids = collections.Counter(it["wID"] for d, it in dump_items(hmenu_normal) if d > 0 and it["wID"] != 0)
+    assert len(post_ids) >= len(set(sample_wids)), "弹出菜单后懒加载项命令 ID 丢失"
+
+    # ---------- 3. Shift 全量逃生舱 ----------
+    time.sleep(0.3)
+    hmenu_shift, _ = build_native_menu(icm)
+    vcall(mg_init_ptr, 3, ctypes.c_long, [c_void_p, c_void_p, c_void_p], c_void_p(pidl_folder), c_void_p(ido), None)
+    user32.keybd_event(0x10, 0x2A, 0, 0)
+    time.sleep(0.15)
+    try:
+        shift_hr = ctypes.c_long(
+            vcall(
+                mg_icm_ptr, 3, ctypes.c_long,
+                [c_void_p, wt.UINT, wt.UINT, wt.UINT, wt.UINT],
+                c_void_p(hmenu_shift), 0, MG_ICMD_FIRST, 0x7FFF, 0,
+            )
+        ).value
+    finally:
+        user32.keybd_event(0x10, 0x2A, 2, 0)
+    assert shift_hr > 0
+    top_shift = [
+        (get_item_info(hmenu_shift, i) or {}).get("title", "")
+        for i in range(user32.GetMenuItemCount(c_void_p(hmenu_shift)))
+        if not (get_item_info(hmenu_shift, i) or {}).get("is_sep")
+    ]
+    top_shift = [t for t in top_shift if t]
+    assert "压缩与解压" not in top_shift and "网盘与分享" not in top_shift, "Shift 下不应出现懒加载分组"
+    has_restored = any("7-zip" in t.lower() or "bandizip" in t.lower() for t in top_shift)
+    assert has_restored, f"Shift 下未把被 Blocked 的压缩扩展同步补回顶层: {top_shift[:25]}"
+    print(f"[5] Shift 全量模式通过：分组消失，被跳过的扩展已同步补回顶层（{top_shift[:18]}）")
+    popup_and_capture(hmenu_shift, shot_shift)
     user32.DestroyMenu(c_void_p(hmenu_shift))
 
-    vcall(mg_obj.value, 2, ctypes.c_ulong, [])
-    vcall(mg_icm.value, 2, ctypes.c_ulong, [])
-    ole32.CoUninitialize()
+    vcall(mg_init_ptr, 2, ctypes.c_ulong, [])
+    vcall(mg_icm_ptr, 2, ctypes.c_ulong, [])
+    vcall(mg_icm2.value, 2, ctypes.c_ulong, [])
+    vcall(mg_icm3.value, 2, ctypes.c_ulong, [])
+
+    # ---------- 4. Blocked 卸载精确还原验证（随后重新安装恢复使用） ----------
+    before_uninstall = get_blocked_values()
+    r1 = subprocess.run([str(CMENU_EXE), "uninstall"], capture_output=True)
+    print("\n[6] cmenu uninstall 输出:\n" + r1.stdout.decode("utf-8", errors="ignore"))
+    assert r1.returncode == 0
+    after_uninstall = get_blocked_values()
+    leftover = set(after_uninstall) - user_original_blocked
+    assert not leftover, f"卸载后仍残留 MenuGlaze 写入的 Blocked 项: {leftover}"
+    assert set(after_uninstall).issubset(user_original_blocked), f"卸载误删了用户原有 Blocked 项: {user_original_blocked - set(after_uninstall)}"
+    print(f"卸载后 Blocked 精确还原为 {len(after_uninstall)} 项（用户原有 {len(user_original_blocked)} 项零误删，托管项全部清除）")
+
+    r2 = subprocess.run([str(CMENU_EXE), "install", "--dir", str(MG_INSTALL_DIR)], capture_output=True)
+    assert r2.returncode == 0, r2.stdout.decode("utf-8", errors="ignore") + r2.stderr.decode("utf-8", errors="ignore")
+    after_reinstall = get_blocked_values()
+    assert set(after_reinstall) == set(before_uninstall), "重新 install 后 Blocked 集合与测试前不一致"
+    print("已重新 install 恢复 MenuGlaze 工作状态（未重启 Explorer，保持当前已生效环境）")
 
     shell32.ILFree(pidl_folder)
-    print("\nREAL MENU E2E PASSED")
-    print("NORMAL_SHOT=" + out_normal)
-    print("SHIFT_SHOT=" + out_shift)
+    ole32.CoUninitialize()
+    print("\nREAL MENU V0.2 E2E PASSED")
+    print(f"SHOT_ROOT={shot_root}")
+    print(f"SHOT_GROUP={shot_group}")
+    print(f"SHOT_SHIFT={shot_shift}")
 
 
 if __name__ == "__main__":

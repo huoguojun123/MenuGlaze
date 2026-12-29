@@ -3,3 +3,5 @@
 *.pdb
 Cargo.lock.bak
 /Dist
+
+__pycache__/

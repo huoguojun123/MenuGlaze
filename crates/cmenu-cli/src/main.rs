@@ -1,5 +1,6 @@
-use menuglaze_core::config::parse_and_validate_toml;
+use menuglaze_core::config::{parse_and_validate_toml, Config};
 use menuglaze_core::default_config::DEFAULT_CONFIG_TOML;
+use menuglaze_core::lazy_plan::desired_blocked_clsids;
 use menuglaze_shell::{config_store, registry};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -93,9 +94,21 @@ fn cmd_install(args: &[String]) -> i32 {
             for (name, ok) in registry::registration_status() {
                 println!("  [{}] {}", if ok { "OK" } else { "--" }, name);
             }
-            println!("\n注意：需要重启 Windows 资源管理器后新扩展才会被加载。");
-            println!("可执行：cmenu.exe restart-explorer");
+
+            // v0.2：同步懒加载 Blocked 列表
+            if let Ok(text) = std::fs::read_to_string(&cfg_path) {
+                match parse_and_validate_toml(&text) {
+                    Ok(cfg) => sync_blocked_with_config(&cfg),
+                    Err(e) => eprintln!("配置解析失败，未同步 Blocked：{e}"),
+                }
+            }
+
+            println!("\n注意：Blocked 名单变化需要重启 Windows 资源管理器后生效。");
+            println!("可执行：cmenu.exe restart-explorer（或加 --restart-explorer 自动重启）");
             println!("恢复原生：按住 Shift 右键，或执行 cmenu.exe uninstall");
+            if args.iter().any(|a| a == "--restart-explorer") {
+                restart_explorer();
+            }
             0
         }
         Err(e) => {
@@ -105,14 +118,70 @@ fn cmd_install(args: &[String]) -> i32 {
     }
 }
 
+fn sync_blocked_with_config(cfg: &Config) {
+    let candidates = registry::enumerate_context_handlers();
+    let desired = desired_blocked_clsids(&candidates, cfg);
+    match registry::sync_managed_blocked(&desired) {
+        Ok((added, removed)) => {
+            let managed_now = registry::managed_blocked_clsids();
+            println!(
+                "懒加载首屏加速：同步 HKCU Blocked 完成（本次新增 {added}，移除 {removed}，当前托管共 {} 项）。",
+                managed_now.len()
+            );
+            if !managed_now.is_empty() {
+                for c in &managed_now {
+                    println!("  - {c}");
+                }
+            }
+        }
+        Err(e) => eprintln!("同步 Blocked 失败：{e}"),
+    }
+}
+
+fn cmd_sync(args: &[String]) -> i32 {
+    let path = arg_value(args, "--config")
+        .map(PathBuf::from)
+        .or_else(config_store::find_config_path);
+    let Some(path) = path else {
+        eprintln!("未找到配置文件 menuglaze.toml，请先运行 cmenu install 或用 --config 指定路径。");
+        return 1;
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("读取配置失败 {}: {e}", path.display());
+            return 1;
+        }
+    };
+    match parse_and_validate_toml(&text) {
+        Ok(cfg) => {
+            println!("按配置同步懒加载 Blocked：{}", path.display());
+            sync_blocked_with_config(&cfg);
+            if args.iter().any(|a| a == "--restart-explorer") {
+                restart_explorer();
+            } else {
+                println!("提示：Blocked 变更需重启 Explorer 后对新菜单生效（cmenu sync --restart-explorer）。");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 fn cmd_uninstall(args: &[String]) -> i32 {
     match registry::unregister() {
         Ok(()) => {
             println!("已移除 MenuGlaze 的全部右键菜单注册项（HKCU）。");
+            println!(
+                "已清理 MenuGlaze 自己写入的全部 HKCU Blocked 值（用户原有 Blocked 项不受影响）。"
+            );
             if args.iter().any(|a| a == "--restart-explorer") {
                 restart_explorer();
             } else {
-                println!("当前已加载的 DLL 将在下次资源管理器重启后释放。");
+                println!("当前已加载的 DLL 与 Blocked 缓存将在下次资源管理器重启后释放。");
             }
             0
         }
@@ -144,6 +213,20 @@ fn cmd_status() -> i32 {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "未找到（使用默认原生菜单）".into())
     );
+    if let Some(cfg) = config_store::get_active_config() {
+        println!(
+            "配置：general.enabled = {}，lazy.enabled = {}，分组 {} 个，handler 规则 {} 条",
+            cfg.general.enabled,
+            cfg.lazy.enabled,
+            cfg.groups.len(),
+            cfg.handlers.len()
+        );
+    }
+    let managed = registry::managed_blocked_clsids();
+    println!("MenuGlaze 托管的 HKCU Blocked 项（{} 个）：", managed.len());
+    for c in &managed {
+        println!("  - {c}");
+    }
     0
 }
 
@@ -161,11 +244,15 @@ fn cmd_check(args: &[String]) -> i32 {
             Ok(cfg) => {
                 println!("配置校验通过：{}", path.display());
                 println!(
-                    "  分组 {} 个，规则 {} 条",
+                    "  分组 {} 个，移动规则 {} 条，懒加载 handler 规则 {} 条",
                     cfg.groups.len(),
-                    cfg.rules.len()
+                    cfg.rules.len(),
+                    cfg.handlers.len()
                 );
-                println!("  enabled = {}", cfg.general.enabled);
+                println!(
+                    "  general.enabled = {}，lazy.enabled = {}",
+                    cfg.general.enabled, cfg.lazy.enabled
+                );
                 0
             }
             Err(e) => {
@@ -180,11 +267,28 @@ fn cmd_check(args: &[String]) -> i32 {
     }
 }
 
+fn print_help() {
+    println!("MenuGlaze 命令行工具 (cmenu)");
+    println!("用法：");
+    println!("  cmenu install [--dir <目录>] [--dll <dll路径>] [--restart-explorer]");
+    println!("                                                安装并注册右键扩展，自动同步懒加载 Blocked");
+    println!("  cmenu uninstall [--restart-explorer]          卸载并清理注册表与 MenuGlaze 托管的 Blocked");
+    println!(
+        "  cmenu sync [--config <路径>] [--restart-explorer]  按当前配置差量同步 HKCU Blocked"
+    );
+    println!("  cmenu status                                查看注册、配置与托管 Blocked 状态");
+    println!("  cmenu check [配置文件路径]                  校验 TOML 配置合法性");
+    println!(
+        "  cmenu restart-explorer                      重启资源管理器（Blocked 变更需重启生效）"
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         Some("install") => cmd_install(&args[1..]),
         Some("uninstall") => cmd_uninstall(&args[1..]),
+        Some("sync") => cmd_sync(&args[1..]),
         Some("status") => cmd_status(),
         Some("check") => cmd_check(&args[1..]),
         Some("restart-explorer") => {
@@ -192,23 +296,11 @@ fn main() {
             0
         }
         Some("help") | Some("--help") | Some("-h") | None => {
-            println!("MenuGlaze 命令行工具 (cmenu)");
-            println!("用法：");
-            println!("  cmenu install [--dir <目录>] [--dll <dll路径>]  安装并注册右键扩展（HKCU，免管理员）");
-            println!("  cmenu uninstall [--restart-explorer]            卸载并清理注册表");
-            println!("  cmenu status                                  查看注册与配置状态");
-            println!("  cmenu check [配置文件路径]                    校验 TOML 配置合法性");
-            println!("  cmenu restart-explorer                        重启资源管理器");
+            print_help();
             0
         }
         _ => {
-            println!("MenuGlaze 命令行工具 (cmenu)");
-            println!("用法：");
-            println!("  cmenu install [--dir <目录>] [--dll <dll路径>]  安装并注册右键扩展（HKCU，免管理员）");
-            println!("  cmenu uninstall [--restart-explorer]            卸载并清理注册表");
-            println!("  cmenu status                                  查看注册与配置状态");
-            println!("  cmenu check [配置文件路径]                    校验 TOML 配置合法性");
-            println!("  cmenu restart-explorer                        重启资源管理器");
+            print_help();
             if !args.is_empty() {
                 1
             } else {
