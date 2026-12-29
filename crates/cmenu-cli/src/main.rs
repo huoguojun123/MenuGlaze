@@ -119,7 +119,14 @@ fn cmd_install(args: &[String]) -> i32 {
 }
 
 fn sync_blocked_with_config(cfg: &Config) {
-    let candidates = registry::enumerate_context_handlers();
+    let candidates: Vec<_> = registry::enumerate_context_handlers()
+        .into_iter()
+        .filter(|c| {
+            !registry::clsid_is_shared_shell_component(&menuglaze_core::lazy_plan::normalize_clsid(
+                &c.clsid,
+            ))
+        })
+        .collect();
     let desired = desired_blocked_clsids(&candidates, cfg);
     match registry::sync_managed_blocked(&desired) {
         Ok((added, removed)) => {
@@ -294,6 +301,21 @@ fn main() {
         Some("restart-explorer") => {
             restart_explorer();
             0
+        }
+        Some("settings") => {
+            let exe = exe_dir().join("menuglaze-settings.exe");
+            if !exe.exists() {
+                eprintln!("未找到设置中心程序：{}", exe.display());
+                1
+            } else {
+                match Command::new(&exe).spawn() {
+                    Ok(_) => 0,
+                    Err(e) => {
+                        eprintln!("启动设置中心失败：{e}");
+                        1
+                    }
+                }
+            }
         }
         Some("help") | Some("--help") | Some("-h") | None => {
             print_help();

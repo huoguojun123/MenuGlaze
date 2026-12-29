@@ -4,6 +4,7 @@ pub mod default_config;
 pub mod lazy_plan;
 pub mod matcher;
 pub mod planner;
+pub mod unified;
 
 pub use config::{Config, ConfigError};
 pub use context::{SceneContext, SceneKind};

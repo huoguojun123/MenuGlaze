@@ -146,10 +146,36 @@ pub fn plan_lazy(candidates: &[HandlerCandidate], cfg: &Config, scene: &SceneCon
             continue;
         }
 
+        // v1.0：显式 entries 中的 handler:{CLSID} 设置优先于一切场景规则
+        if let Some(es) = crate::unified::handler_explicit_setting(cfg, &c.clsid) {
+            match es.action {
+                crate::config::EntryAction::Top => continue, // 原生顶层，不写 Blocked
+                crate::config::EntryAction::Hide => continue, // 已 Blocked，隐藏不进组
+                crate::config::EntryAction::Group => {
+                    if let Some(gid) = es.group.as_deref() {
+                        if let Some(gi) = group_by_id(&cfg.groups, gid) {
+                            buckets[gi].push(c.clone());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         let rule_by_name: Option<&CompiledHandlerRule> =
             compiled.iter().find(|r| c.matches_patterns(&r.patterns));
         let scene_rule: Option<&CompiledHandlerRule> =
             compiled.iter().find(|r| r.matches(c, scene));
+
+        // 默认极简：未命中任何 handler 规则的第三方扩展统一进自动分类/更多分组（其全局 Blocked 已跳过）
+        if scene_rule.is_none() && rule_by_name.is_none() && cfg.minimal.enabled {
+            if let Some(gid) = crate::unified::default_handler_group(cfg, &c.name) {
+                if let Some(gi) = group_by_id(&cfg.groups, &gid) {
+                    buckets[gi].push(c.clone());
+                    continue;
+                }
+            }
+        }
 
         if let Some(r) = scene_rule {
             if r.action == HandlerAction::Group
@@ -244,26 +270,16 @@ pub fn desired_blocked_clsids(candidates: &[HandlerCandidate], cfg: &Config) -> 
     if !cfg.general.enabled || !cfg.lazy.enabled {
         return Vec::new();
     }
-    let patterns: Vec<(Vec<String>, HandlerAction)> = cfg
-        .handlers
-        .iter()
-        .map(|r| (split_patterns(&r.match_expr), r.action))
-        .collect();
-
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for c in candidates {
         let clsid = normalize_clsid(&c.clsid);
-        if clsid == "{49356C7A-23F9-4E77-B27C-549D7830AA46}" || !seen.insert(clsid.clone()) {
+        if clsid == crate::unified::MENU_GLAZE_CLSID || !seen.insert(clsid.clone()) {
             continue;
         }
-        for (pats, action) in &patterns {
-            if c.matches_patterns(pats) {
-                if matches!(action, HandlerAction::Group | HandlerAction::Block) {
-                    out.push(clsid);
-                }
-                break; // 先命中先赢（Keep 命中则阻止后续 Group 规则将其加入 Blocked）
-            }
+        let (policy, _explicit) = crate::unified::handler_block_policy(&c.name, &c.clsid, cfg);
+        if matches!(policy, crate::unified::HandlerBlockPolicy::Blocked(_)) {
+            out.push(clsid);
         }
     }
     out

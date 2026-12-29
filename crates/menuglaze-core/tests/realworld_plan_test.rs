@@ -90,13 +90,23 @@ fn realworld_background_scene_is_untouched_and_dir_adapts() {
         })
         .collect();
 
-    // 背景场景：* / AllFilesystemObjects / Directory 专用均不适用，背景 handler 也未被规则收纳 -> 0 分组、0 补回
+    // 背景场景（v1.0 统一极简）：* / AllFilesystemObjects / Directory 专用均不混入背景；
+    // 背景专属 handler（ACE、显卡控制面板）收进「更多工具」分组而非散落顶层，0 补回。
     let back_p = plan_lazy(&cands, &cfg, &SceneContext::back());
-    assert!(
-        back_p.groups.is_empty(),
-        "背景右键不应出现任何 MenuGlaze 分组"
-    );
     assert!(back_p.top_level_fallback.is_empty());
+    let back_grouped: Vec<&str> = back_p
+        .group_handlers
+        .iter()
+        .flat_map(|v| v.iter().map(|h| h.name.as_str()))
+        .collect();
+    assert_eq!(
+        back_grouped.len(),
+        2,
+        "背景场景只应收纳 2 个背景专属扩展: {back_grouped:?}"
+    );
+    assert!(back_grouped.contains(&"ACE"));
+    assert!(back_grouped.contains(&"NvCplDesktopContext"));
+    assert!(back_p.groups.iter().any(|g| g.id == "more"));
 
     // 文件夹场景：Directory 专用 handler（qingshellext / FileSyncEx / MiDropExtMenu）进入对应分组，
     // 且 ACE / NVIDIA 桌面背景 handler 不进组也不进补回
@@ -131,11 +141,37 @@ fn realworld_background_scene_is_untouched_and_dir_adapts() {
         .collect();
     assert!(!all_group_names.contains(&"ACE"));
 
-    // Blocked 全局名单（只由名称规则决定，跨场景一致）不混入背景专用 handler
+    // 默认极简下所有未显式保留的第三方扩展均写入 Blocked（共 12 个）
     let blocked = desired_blocked_clsids(&cands, &cfg);
     assert_eq!(
         blocked.len(),
-        10,
-        "预期 10 个被收纳的第三方 handler 写入 Blocked: {blocked:?}"
+        12,
+        "默认极简下预期 12 个第三方 handler 写入 Blocked: {blocked:?}"
     );
+
+    // 统一 entries 覆盖：显式把 ACE 提到顶层后，它移出 Blocked 且不进背景分组
+    let mut cfg2 = cfg.clone();
+    let ace_clsid = cands
+        .iter()
+        .find(|c| c.name == "ACE")
+        .unwrap()
+        .clsid
+        .clone();
+    cfg2.entries.insert(
+        menuglaze_core::unified::handler_uid(&ace_clsid),
+        menuglaze_core::config::EntrySetting {
+            action: menuglaze_core::config::EntryAction::Top,
+            group: None,
+        },
+    );
+    let blocked2 = desired_blocked_clsids(&cands, &cfg2);
+    assert_eq!(blocked2.len(), 11);
+    assert!(!blocked2.contains(&menuglaze_core::lazy_plan::normalize_clsid(&ace_clsid)));
+    let back_p2 = plan_lazy(&cands, &cfg2, &SceneContext::back());
+    let back_grouped2: Vec<&str> = back_p2
+        .group_handlers
+        .iter()
+        .flat_map(|v| v.iter().map(|h| h.name.as_str()))
+        .collect();
+    assert_eq!(back_grouped2, vec!["NvCplDesktopContext"]);
 }

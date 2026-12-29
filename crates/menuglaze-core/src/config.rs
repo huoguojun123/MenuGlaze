@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -8,9 +8,14 @@ use std::fmt;
 pub struct Config {
     pub general: GeneralConfig,
     pub lazy: LazyConfig,
+    /// v1.0 默认极简与自动归类策略（minimal.enabled = true 时非核心项收进折叠分组）。
+    pub minimal: MinimalConfig,
     pub groups: Vec<GroupConfig>,
     pub rules: Vec<RuleConfig>,
     pub handlers: Vec<HandlerRuleConfig>,
+    /// v1.0 统一右键项归宿表：key 为 uid（"handler:{CLSID}"、"sys:18"、"sys:default_open" 或 "title:规范化标题"），
+    /// value 为归宿设置（顶层显示 / 收进指定分组 / 日常隐藏）。显式 entries 优先级高于 handlers/rules 与极简默认。
+    pub entries: BTreeMap<String, EntrySetting>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +44,46 @@ pub struct LazyConfig {
 impl Default for LazyConfig {
     fn default() -> Self {
         Self { enabled: true }
+    }
+}
+
+/// 统一归宿：顶层显示 / 收进分组 / 不显示（Shift 全量找回）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryAction {
+    Top,
+    Group,
+    Hide,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntrySetting {
+    pub action: EntryAction,
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// 默认极简策略：核心系统项（打开、打开方式、剪切、复制、删除、属性）留顶层，
+/// 其余系统项收进 system_group，未显式归类的第三方扩展/静态项自动分类或收进 other_group。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MinimalConfig {
+    pub enabled: bool,
+    pub system_group: String,
+    pub other_group: String,
+    /// 未显式配置的项是否按名称关键字自动建议分类（压缩/网盘/分享/安全/工具），否则统一收进 other_group。
+    pub auto_classify: bool,
+}
+
+impl Default for MinimalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            system_group: "system".to_string(),
+            other_group: "more".to_string(),
+            auto_classify: true,
+        }
     }
 }
 
@@ -322,6 +367,45 @@ impl Config {
             for e in &h.exts {
                 if e.trim().trim_start_matches('.').is_empty() {
                     errors.push(format!("{label} 的 exts 含空扩展名 `{e}`"));
+                }
+            }
+        }
+
+        if self.minimal.enabled {
+            if !self.minimal.system_group.is_empty()
+                && !id_to_idx.contains_key(self.minimal.system_group.as_str())
+            {
+                errors.push(format!(
+                    "minimal.system_group 引用的分组 `{}` 不存在",
+                    self.minimal.system_group
+                ));
+            }
+            if !self.minimal.other_group.is_empty()
+                && !id_to_idx.contains_key(self.minimal.other_group.as_str())
+            {
+                errors.push(format!(
+                    "minimal.other_group 引用的分组 `{}` 不存在",
+                    self.minimal.other_group
+                ));
+            }
+        }
+
+        for (uid, s) in &self.entries {
+            if uid.trim().is_empty() {
+                errors.push("entries 中存在空 uid 键".to_string());
+            }
+            match s.action {
+                EntryAction::Group => match &s.group {
+                    None => errors.push(format!("entries.{uid} 为 group，必须指定 group 字段")),
+                    Some(gid) if !id_to_idx.contains_key(gid.as_str()) => {
+                        errors.push(format!("entries.{uid} 引用的分组 `{gid}` 不存在"))
+                    }
+                    _ => {}
+                },
+                EntryAction::Top | EntryAction::Hide => {
+                    if s.group.is_some() {
+                        errors.push(format!("entries.{uid} 非 group 时不应设置 group 字段"));
+                    }
                 }
             }
         }

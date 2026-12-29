@@ -418,7 +418,7 @@ pub fn enumerate_context_handlers() -> Vec<HandlerCandidate> {
 
 /// 防护检查：若某 CLSID 同时承担图标角标（OneDrive/网盘同步状态图标）、图标处理或拷贝钩子角色，
 /// 则不应放进全局 `Blocked`（否则会把它的非右键功能一并禁用）。
-fn clsid_is_shared_shell_component(norm_clsid: &str) -> bool {
+pub fn clsid_is_shared_shell_component(norm_clsid: &str) -> bool {
     unsafe {
         // 1. ShellIconOverlayIdentifiers：子键默认值即 CLSID
         let ovl = r"Software\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers";

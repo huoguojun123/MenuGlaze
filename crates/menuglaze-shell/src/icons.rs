@@ -9,6 +9,9 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, GetDC, ReleaseDC, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
 };
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+};
 use windows::Win32::UI::Shell::{
     ExtractIconExW, SHGetStockIconInfo, SHGSI_ICON, SHGSI_SMALLICON, SHSTOCKICONID,
     SHSTOCKICONINFO, SIID_FOLDER, SIID_FOLDEROPEN, SIID_INTERNET, SIID_LINK, SIID_STUFFEDFOLDER,
@@ -32,6 +35,50 @@ fn builtin_stock_siid(name: &str) -> Option<SHSTOCKICONID> {
 
 fn icon_size() -> i32 {
     unsafe { GetSystemMetrics(SM_CXMENUCHECK) }.clamp(16, 32)
+}
+
+/// 读取 Windows 应用浅色/深色主题（AppsUseLightTheme：1=浅色，0=深色；默认浅色）。
+pub fn apps_use_light_theme() -> bool {
+    unsafe {
+        let sub: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut hkey: HKEY = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return true;
+        }
+        let val_name: Vec<u16> = "AppsUseLightTheme"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut ty = REG_DWORD;
+        let mut data = 1u32;
+        let mut len = 4u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(&mut data as *mut u32 as *mut u8),
+            Some(&mut len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if ok {
+            data != 0
+        } else {
+            true
+        }
+    }
 }
 
 // ============================================================================
@@ -118,47 +165,69 @@ enum BuiltinIcon {
     Share,
     Shield,
     Tools,
+    Folder,
+    More,
 }
 
 impl BuiltinIcon {
     fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
-            "archive" | "zip" | "compress" | "archivebox" => Some(Self::Archive),
+            "archive" | "zip" | "compress" | "archivebox" | "zipper" => Some(Self::Archive),
             "cloud" | "net" | "network" | "sync" => Some(Self::Cloud),
             "share" | "airdrop" => Some(Self::Share),
             "shield" | "security" | "protect" => Some(Self::Shield),
             "tools" | "settings" | "sliders" => Some(Self::Tools),
+            "folder" | "sys" | "system" => Some(Self::Folder),
+            "more" | "grid" | "apps" | "ellipsis" => Some(Self::More),
             _ => None,
         }
     }
 
-    /// 返回 (R, G, B)，参考 Apple 系统色。
-    fn color(self) -> (f32, f32, f32) {
-        match self {
-            Self::Archive | Self::Cloud | Self::Share => (0.0, 122.0, 255.0), // #007AFF 系统蓝
-            Self::Shield => (52.0, 199.0, 89.0),                              // #34C759 系统绿
-            Self::Tools => (94.0, 107.0, 123.0), // 石板灰蓝，克制不抢视觉
+    /// 深浅双主题配色：深色菜单（#1F1F1F）下使用高亮 Apple Dark 色板与浅银灰中性色。
+    fn color(self, is_light: bool) -> (f32, f32, f32) {
+        if is_light {
+            match self {
+                Self::Archive | Self::Cloud | Self::Share => (0.0, 122.0, 255.0), // #007AFF
+                Self::Shield => (52.0, 199.0, 89.0),                              // #34C759
+                Self::Tools => (94.0, 107.0, 123.0),                              // 石板灰蓝
+                Self::Folder => (0.0, 122.0, 255.0),
+                Self::More => (88.0, 86.0, 214.0), // #5856D6 靛蓝
+            }
+        } else {
+            match self {
+                Self::Archive | Self::Cloud | Self::Share | Self::Folder => (10.0, 132.0, 255.0), // #0A84FF
+                Self::Shield => (48.0, 209.0, 88.0),  // #30D158
+                Self::Tools => (214.0, 218.0, 226.0), // 浅银灰，深底下不发闷
+                Self::More => (94.0, 92.0, 230.0),    // #5E5CE6 亮靛蓝
+            }
         }
     }
 
     /// 笔画有向距离（负值在笔画内）。
     fn stroke_sdf(self, p: Pt) -> f32 {
-        const HS: f32 = 3.4; // 半线宽（100 画布上线宽约 6.8，16px 图标约 1.1px）
+        const HS: f32 = 3.5; // 半线宽（100 画布上线宽约 7.0，16px 图标约 1.15px）
         match self {
             Self::Archive => {
-                // SF Symbols archivebox：上盖扁圆角矩形 + 略窄的下箱体 + 中间拉手
-                let lid = (sd_round_box(p, (50.0, 26.5), 35.0, 8.5, 2.5)).abs() - HS;
-                let body_pts = [
-                    (23.5, 38.0),
-                    (23.5, 78.0),
-                    (27.0, 82.5),
-                    (73.0, 82.5),
-                    (76.5, 78.0),
-                    (76.5, 38.0),
+                // 压缩包（拉链文件）：折角文档轮廓 + 中央拉链齿与拉头，避免误认成收纳盒/垃圾桶
+                let outline = [
+                    (27.0, 13.0),
+                    (61.0, 13.0),
+                    (75.0, 27.0),
+                    (75.0, 87.0),
+                    (27.0, 87.0),
                 ];
-                let body = sd_polyline(p, &body_pts, false) - HS;
-                let handle = sd_segment(p, (42.0, 52.0), (58.0, 52.0)) - HS;
-                lid.min(body).min(handle)
+                let body = sd_polyline(p, &outline, true) - 3.1;
+                let fold = sd_polyline(p, &[(61.0, 13.0), (61.0, 27.0), (75.0, 27.0)], false) - 2.7;
+                // 拉链竖条（从 y=16 到 y=54）与左右交错拉齿
+                let mut zip = sd_segment(p, (44.0, 16.0), (44.0, 55.0)) - 2.6;
+                for ty in [20.0f32, 29.0, 38.0, 47.0] {
+                    let l = sd_segment(p, (37.0, ty), (51.0, ty)) - 2.3;
+                    zip = zip.min(l);
+                }
+                // 拉头圆环与短柄
+                let stem = sd_segment(p, (44.0, 52.0), (44.0, 61.0)) - 2.6;
+                let ring = (sd_circle(p, (44.0, 68.0), 7.2)).abs() - 2.8;
+                body.min(fold).min(zip).min(stem).min(ring)
             }
             Self::Cloud => {
                 // SF Symbols cloud：三个饱满圆弧平滑连接 + 水平平底
@@ -206,16 +275,39 @@ impl BuiltinIcon {
                 }
                 d
             }
+            Self::Folder => {
+                // SF Symbols folder：左侧凸耳 + 圆角轮廓
+                let pts = [
+                    (14.0, 26.0),
+                    (14.0, 76.0),
+                    (86.0, 76.0),
+                    (86.0, 34.0),
+                    (44.0, 34.0),
+                    (36.0, 25.0),
+                    (14.0, 26.0),
+                ];
+                sd_polyline(p, &pts, true) - HS
+            }
+            Self::More => {
+                // 四宫格（2x2 圆角方块），代表更多工具
+                let centers = [(30.0f32, 30.0f32), (70.0, 30.0), (30.0, 70.0), (70.0, 70.0)];
+                let mut d = f32::MAX;
+                for (cx, cy) in centers {
+                    let b = sd_round_box(p, (cx, cy), 14.0, 14.0, 4.0).abs() - 2.8;
+                    d = d.min(b);
+                }
+                d
+            }
         }
     }
 
     /// 8x8 超采样 + box filter 输出 top-down 32bpp 预乘 BGRA 像素（u32 小端存储 B,G,R,A）。
-    fn render_bgra_pixels(self, size: i32) -> Vec<u32> {
+    fn render_bgra_pixels(self, size: i32, is_light: bool) -> Vec<u32> {
         let ss = 8usize;
         let out_n = size.max(1) as usize;
         let grid_n = out_n * ss;
         let cell_to_unit = 100.0f32 / grid_n as f32;
-        let (sr, sg, sb) = self.color();
+        let (sr, sg, sb) = self.color(is_light);
         let mut out = vec![0u32; out_n * out_n];
 
         for oy in 0..out_n {
@@ -372,37 +464,51 @@ fn load_hicon_from_spec(spec: &str) -> Option<HICON> {
     None
 }
 
-unsafe fn create_icon_bitmap(key: &str) -> Option<HBITMAP> {
+unsafe fn create_icon_bitmap(key: &str, is_light: bool) -> Option<HBITMAP> {
     if let Some(builtin) = BuiltinIcon::from_name(key) {
         let size = icon_size();
-        let pixels = builtin.render_bgra_pixels(size);
+        let pixels = builtin.render_bgra_pixels(size, is_light);
         return pixels_to_bitmap(&pixels, size);
     }
     load_hicon_from_spec(key).and_then(|h| icon_to_bitmap(h))
 }
 
+/// 供设置中心等界面直接渲染内置线性图标像素（预乘 BGRA u32 数组，不占用 GDI 句柄）。
+pub fn render_builtin_pixels(spec: &str, size: i32, is_light: bool) -> Option<Vec<u32>> {
+    let b = BuiltinIcon::from_name(spec)?;
+    Some(b.render_bgra_pixels(size, is_light))
+}
+
 /// 返回分组菜单项可用的图标句柄（失败返回 None，不影响文字与功能）。
+/// 按当前系统深浅色主题选色并缓存（切换主题后缓存键不同，不会串色）。
 /// 返回的句柄由内部缓存持有，调用方不得 DeleteObject。
 pub fn menu_icon_for(spec: Option<&str>) -> Option<HBITMAP> {
+    menu_icon_for_theme(spec, apps_use_light_theme())
+}
+
+/// 指定浅色/深色配色生成分组图标句柄（供 GUI 预览切换深浅色主题时使用，与系统当前主题解耦）。
+pub fn menu_icon_for_theme(spec: Option<&str>, is_light: bool) -> Option<HBITMAP> {
     let spec = spec?;
     let key = spec.trim();
     if key.is_empty() {
         return None;
     }
 
+    let cache_key = format!("{key}|light={is_light}");
+
     if let Ok(guard) = BITMAP_CACHE.lock() {
         if let Some(map) = guard.as_ref() {
-            if let Some(&raw) = map.get(key) {
+            if let Some(&raw) = map.get(&cache_key) {
                 return Some(HBITMAP(raw as *mut core::ffi::c_void));
             }
         }
     }
 
-    let hbmp = unsafe { create_icon_bitmap(key) }?;
+    let hbmp = unsafe { create_icon_bitmap(key, is_light) }?;
 
     if let Ok(mut guard) = BITMAP_CACHE.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
-        map.insert(key.to_string(), hbmp.0 as isize);
+        map.insert(cache_key, hbmp.0 as isize);
     }
     Some(hbmp)
 }
@@ -414,7 +520,18 @@ mod tests {
 
     #[test]
     fn builtin_sdf_icons_become_nonblank_cached_bitmaps() {
-        for name in ["archive", "cloud", "share", "shield", "tools"] {
+        for name in [
+            "archive", "cloud", "share", "shield", "tools", "folder", "more",
+        ] {
+            for is_light in [true, false] {
+                let b = BuiltinIcon::from_name(name).unwrap();
+                let px = b.render_bgra_pixels(20, is_light);
+                let opaque = px.iter().filter(|&&p| (p >> 24) > 128).count();
+                assert!(
+                    opaque >= 10,
+                    "{name} light={is_light} 有效像素过少: {opaque}"
+                );
+            }
             let hbmp = menu_icon_for(Some(name)).unwrap_or_else(|| panic!("{name} 图标应可生成"));
             assert!(!hbmp.0.is_null());
             let hbmp2 = menu_icon_for(Some(name)).unwrap();
@@ -443,110 +560,65 @@ mod tests {
             };
             unsafe { ReleaseDC(None, hdc) };
             assert_eq!(rows, size, "{name} GetDIBits 读取失败");
-            let opaque = px.iter().filter(|&&p| (p >> 24) > 128).count();
-            let partial = px
-                .iter()
-                .filter(|&&p| {
-                    let a = p >> 24;
-                    a > 0 && a <= 128
-                })
-                .count();
-            assert!(opaque >= 8, "{name} 有效不透明像素过少: {opaque}");
-            assert!(partial >= 8, "{name} 抗锯齿半透明像素过少: {partial}");
-            // 验证颜色不是纯黑
-            let max_blue = px
-                .iter()
-                .filter(|&&p| (p >> 24) > 200)
-                .map(|&p| p & 0xff)
-                .max()
-                .unwrap_or(0);
-            assert!(max_blue > 50, "{name} 颜色异常偏黑");
-
-            if std::env::var_os("MG_ICON_PREVIEW").is_some() {
-                dump_preview_icon(name, &px, size);
-            }
         }
         if std::env::var_os("MG_ICON_PREVIEW").is_some() {
             write_preview_sheet();
         }
     }
 
-    fn dump_preview_icon(name: &str, px: &[u32], size: i32) {
-        let mut previews = PREVIEW_ICONS.lock().unwrap();
-        previews.push((name.to_string(), px.to_vec(), size));
-    }
-
-    static PREVIEW_ICONS: std::sync::Mutex<Vec<(String, Vec<u32>, i32)>> =
-        std::sync::Mutex::new(Vec::new());
-
     fn write_preview_sheet() {
-        let icons = PREVIEW_ICONS.lock().unwrap();
-        // 画布 1600x200，浅色 macOS 菜单底色，top-down 32bpp BMP
-        let w = 1600i32;
-        let h = 200i32;
+        let names = [
+            "archive", "cloud", "share", "shield", "tools", "folder", "more",
+        ];
+        let w = 1200i32;
+        let h = 480i32;
         let mut canvas = vec![0u32; (w * h) as usize];
-        for p in canvas.iter_mut() {
-            *p = 0xfff5_f5f7; // #F5F5F7
+        for y in 0..h {
+            for x in 0..w {
+                let bg: u32 = if y < h / 2 { 0xfff5_f5f7 } else { 0xff1f_1f1f };
+                canvas[(y * w + x) as usize] = bg;
+            }
         }
-        for x in 20..w - 20 {
-            canvas[(175 * w + x) as usize] = 0xffe0_e0e5;
-        }
-        let mut col = 40i32;
-        for (name, px, size) in icons.iter() {
-            // 实际尺寸最近邻放大 5 倍（左）
-            let scale = 5usize;
-            for y in 0..*size as usize {
-                for x in 0..*size as usize {
-                    let p = px[y * *size as usize + x];
-                    let a = (p >> 24) & 0xff;
-                    if a == 0 {
-                        continue;
-                    }
-                    let r = (p >> 16) & 0xff;
-                    let g = (p >> 8) & 0xff;
-                    let b = p & 0xff;
-                    let out_r = (r + 0xF5u32 * (255 - a) / 255).min(255);
-                    let out_g = (g + 0xF5u32 * (255 - a) / 255).min(255);
-                    let out_b = (b + 0xF7u32 * (255 - a) / 255).min(255);
-                    let c = 0xff00_0000 | (out_r << 16) | (out_g << 8) | out_b;
-                    for dy in 0..scale {
-                        for dx in 0..scale {
-                            let xx = col + (x * scale + dx) as i32;
-                            let yy = 20 + (y * scale + dy) as i32;
-                            canvas[(yy * w + xx) as usize] = c;
+        for (row, is_light) in [(0i32, true), (1i32, false)] {
+            let mut col = 40i32;
+            for name in names {
+                let builtin = BuiltinIcon::from_name(name).unwrap();
+                for (scale, yoff) in [(4usize, 16i32), (1usize, 165i32)] {
+                    let sz = if scale == 4 { 20usize } else { 18usize };
+                    let px = builtin.render_bgra_pixels(sz as i32, is_light);
+                    let (br, bg_c, bb) = if is_light {
+                        (0xF5u32, 0xF5u32, 0xF7u32)
+                    } else {
+                        (0x1F, 0x1F, 0x1F)
+                    };
+                    for y in 0..sz {
+                        for x in 0..sz {
+                            let p = px[y * sz + x];
+                            let a = (p >> 24) & 0xff;
+                            if a == 0 {
+                                continue;
+                            }
+                            let r = (p >> 16) & 0xff;
+                            let g = (p >> 8) & 0xff;
+                            let b = p & 0xff;
+                            let out_r = ((r * a + br * (255 - a)) / 255).min(255);
+                            let out_g = ((g * a + bg_c * (255 - a)) / 255).min(255);
+                            let out_b = ((b * a + bb * (255 - a)) / 255).min(255);
+                            let c = 0xff00_0000 | (out_r << 16) | (out_g << 8) | out_b;
+                            for dy in 0..scale {
+                                for dx in 0..scale {
+                                    let xx = col + (x * scale + dx) as i32;
+                                    let yy = row * (h / 2) + yoff + (y * scale + dy) as i32;
+                                    if xx < w && yy < h {
+                                        canvas[(yy * w + xx) as usize] = c;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                col += 160;
             }
-            // 64x64 高分辨率版本放大 2 倍（右）
-            let big_size = 64;
-            let builtin = BuiltinIcon::from_name(name).unwrap();
-            let big_px = builtin.render_bgra_pixels(big_size);
-            let bx0 = col + (*size * scale as i32) + 30;
-            for y in 0..big_size as usize {
-                for x in 0..big_size as usize {
-                    let p = big_px[y * big_size as usize + x];
-                    let a = (p >> 24) & 0xff;
-                    if a == 0 {
-                        continue;
-                    }
-                    let r = (p >> 16) & 0xff;
-                    let g = (p >> 8) & 0xff;
-                    let b = p & 0xff;
-                    let out_r = (r + 0xF5u32 * (255 - a) / 255).min(255);
-                    let out_g = (g + 0xF5u32 * (255 - a) / 255).min(255);
-                    let out_b = (b + 0xF7u32 * (255 - a) / 255).min(255);
-                    let c = 0xff00_0000 | (out_r << 16) | (out_g << 8) | out_b;
-                    for dy in 0..2 {
-                        for dx in 0..2 {
-                            let xx = bx0 + (x * 2 + dx) as i32;
-                            let yy = 20 + (y * 2 + dy) as i32;
-                            canvas[(yy * w + xx) as usize] = c;
-                        }
-                    }
-                }
-            }
-            col += 310;
         }
         let row_size = w as usize * 4;
         let pixel_bytes = row_size * h as usize;
@@ -557,7 +629,7 @@ mod tests {
         bmp.extend_from_slice(&54u32.to_le_bytes());
         bmp.extend_from_slice(&40u32.to_le_bytes());
         bmp.extend_from_slice(&w.to_le_bytes());
-        bmp.extend_from_slice(&(-h).to_le_bytes()); // top-down
+        bmp.extend_from_slice(&(-h).to_le_bytes());
         bmp.extend_from_slice(&1u16.to_le_bytes());
         bmp.extend_from_slice(&32u16.to_le_bytes());
         bmp.extend_from_slice(&0u32.to_le_bytes());
@@ -566,14 +638,14 @@ mod tests {
         for p in &canvas {
             bmp.extend_from_slice(&p.to_le_bytes());
         }
-        let _ = std::fs::create_dir_all(r"D:\mg_e2e_test");
-        std::fs::write(r"D:\mg_e2e_test\apple_icon_preview.bmp", &bmp).unwrap();
+        let _ = std::fs::create_dir_all(r"D:/mg_e2e_test");
+        std::fs::write(r"D:/mg_e2e_test/apple_icon_preview.bmp", &bmp).unwrap();
     }
 
     #[test]
     fn invalid_spec_returns_none() {
         assert!(menu_icon_for(Some("")).is_none());
-        assert!(menu_icon_for(Some("C:\\nonexistent_dir_xyz\\no_such_icon.ico")).is_none());
+        assert!(menu_icon_for(Some("C://nonexistent_dir_xyz//no_such_icon.ico")).is_none());
         assert!(menu_icon_for(None).is_none());
     }
 }

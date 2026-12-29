@@ -3,7 +3,7 @@ pub mod registry;
 
 mod com;
 mod hook;
-mod icons;
+pub mod icons;
 mod lazy;
 
 use std::ffi::c_void;
