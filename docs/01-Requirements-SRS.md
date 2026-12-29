@@ -1,11 +1,11 @@
 # MenuGlaze 需求规格说明书（SRS）
 
-- **版本**：v0.2（懒加载秒弹 + 美化分组）
+- **版本**：v0.3（自适应分类 + 细致排版 + Apple 风线性图标）
 - **状态**：已实现并验证
 - **目标平台**：Windows 10 22H2 x64（首选验证平台），Windows 11 经典右键链路兼容设计
 - **代码仓库**：https://github.com/huoguojun123/MenuGlaze
 
-## 1. 背景与 v0.1 → v0.2 演进原因
+## 1. 背景与 v0.1 → v0.2 → v0.3 演进原因
 
 Windows 原生右键菜单随着软件安装不断膨胀，每次右键都会触发大量第三方 Shell Extension 初始化，导致菜单弹出卡顿（尤其是冷启动时 DLL 读盘与杀软扫描叠加）。
 
@@ -14,6 +14,10 @@ MenuGlaze 的定位是原生右键菜单的「整理器与加速器」。**v0.1 
 - 实测用户反馈：「好丑啊，而且一点也不快，尤其是冷启。」事后重排只优化了「摆盘」，完全没有减少首屏加载开销；纯文字分组硬塞索引 0 也不美观。
 
 **v0.2 的核心转向**：在 Explorer 加载扩展**之前**通过 HKCU `Blocked` 跳过慢/杂第三方扩展的首屏加载，改为 MenuGlaze 带图标分组占位，用户悬停展开分组时才现场加载对应扩展（懒加载）。
+
+**v0.3 的深化**（用户反馈「速度好像还可以，需要细致的优化排版以及自适应分类，还有美化往苹果风格上优化」）：
+- v0.2 只收纳了部分 COM handler，根菜单上还散落着静态动词（夸克上传、ToDesk 快传、微信隔空传送）以及火绒、LockHunter、格式工厂等未收纳 COM 扩展；图标用的是系统 stock 图标（黄色压缩包、地球），视觉上不够现代。
+- v0.3 引入 **`[[handlers]]`（COM 懒加载）+ `[[rules]]`（静态菜单标题归类）双层自适应规则**，配合注册作用域过滤与根菜单首帧前空组裁剪/分隔线精修；分组图标改为自绘 Apple SF Symbols 风格 SDF 抗锯齿线性矢量图标。
 
 ## 2. 核心设计铁律
 
@@ -49,11 +53,11 @@ MenuGlaze 的定位是原生右键菜单的「整理器与加速器」。**v0.1 
   - `position: "top" | "after_open" | "bottom"`（serde `snake_case`），默认 `"after_open"`：
     - `after_open`：找到菜单默认项（`MFS_DEFAULT`，通常即「打开」；无则索引 0）并跳过紧随其后的分隔线，插入分组块；分组块上下各保证一条干净分隔线（已有分隔线不重复添加）。
     - `top`：索引 0 处插入分组块（后面加分隔线）。`bottom`：菜单末尾插入分组块。
-  - `icon: Option<string>`：支持内置别名（`archive`、`cloud`、`folder`、`folder_open`、`link`、`tools`、`share`、`internet`、`package`）、`"stock:N"`（系统 `SHSTOCKICONID` 编号）或外部图标路径（支持 `"文件.ico"` 与 `"程序.exe,索引"`）。
-  - 图标通过 `SHGetStockIconInfo` / `ExtractIconExW` 取 `HICON`，绘制进 32bpp top-down `HBITMAP`（透明通道正常），以 `MIIM_BITMAP` 设置到分组项 `hbmpItem`，句柄进程内缓存不泄漏。
-- 分组项 `wID = 0` 且 `hSubMenu != NULL`（子菜单容器项不占命令 ID），并带 `dwItemData = MG_GROUP_MAGIC` 标记以便幂等清理。
-- 空分组裁剪：分组只有存在匹配 handler 或存在存活子孙分组时才显示；分组顺序在同 `position` 内保持配置声明顺序。
-- 顶层视觉整理：插入分组后合并顶层相邻的连续 `MFT_SEPARATOR`（绝不删除真实菜单项）。
+  - `icon: Option<string>`：内置 Apple 风线性图标名 `archive` / `cloud` / `share` / `shield` / `tools`（含别名如 `zip`、`security`、`settings`），兼容 `"stock:N"` 系统编号与外部路径（`"文件.ico"` / `"程序.exe,索引"`）及原有 stock 别名（`folder` 等）。
+  - 内置线性图标由纯 Rust 距离场（SDF）以 8×8 超采样抗锯齿直接渲染到 `size × size`（`SM_CXMENUCHECK`）的 32bpp top-down 预乘 BGRA `HBITMAP`（`CreateDIBSection` 直写像素），配色参考 Apple 系统色（蓝 `#007AFF`、绿 `#34C759`、石板灰）；非内置别名才回退 `SHGetStockIconInfo` / `ExtractIconExW` 绘制路径。句柄进程内缓存不泄漏。
+- 分组项 `wID = 0` 且 `hSubMenu != NULL`（子菜单容器项不占命令 ID），并带 `dwItemData = MG_GROUP_MAGIC` 标记以便幂等清理与防误搬。
+- 空分组裁剪：QCM 阶段为「含懒加载 handler 的分组」∪「被 `[[rules]]` Move 引用的分组（含祖先链）」预建容器；根菜单首帧整理完成后自底向上裁掉「既无子项又无待懒加载 handler」的分组（从父菜单 `RemoveMenu` 并 `DestroyMenu` 其子菜单）。分组顺序在同 `position` 内保持配置声明顺序。
+- 视觉精修：分组插入后及根菜单首帧整理后均折叠相邻 `MFT_SEPARATOR`、去除首尾孤立分隔线（绝不删除非分隔线真实条目）。
 
 ### FR-3 Handler 收纳规则 `[[handlers]]`
 - 匹配对象：`ContextMenuHandlers` 注册子键名（如 `7-Zip`、`AABdzCtx`、`YunShellExt`）或 CLSID 字符串（大小写不敏感，支持 `|` 多模式与 `*` 通配符）。
@@ -61,10 +65,18 @@ MenuGlaze 的定位是原生右键菜单的「整理器与加速器」。**v0.1 
 - 规则匹配「先命中先赢」：
   - 全局 `desired_blocked_clsids` 只按名称/CLSID 规则命中决定（`group` 和 `block` 加入，`keep` 阻断后续规则并排除），与场景无关——因为 `Blocked` 是全局键值。
   - 场景内归属 `plan_lazy` 结合 `types`/`exts`/`mode` 决定进哪个分组。
-- **零丢失 `top_level_fallback`**：若某候选 handler 会被全局 `Blocked` 跳过（按名称命中了 `group`/`block` 规则），但在当前场景没有命中 `group` 规则，则放入 `top_level_fallback` 在 `QueryContextMenu` 阶段同步加载并插入顶层（不静默丢失）。`action = "block"` 且命中当前场景的项才允许不显示（Shift 下仍恢复）。
+- **注册作用域自适应（`candidate_applies_to_scene`）**：候选 handler 的注册 scope 与当前 `SceneKind` 不符时（如 `Directory`/`Folder` 在非目录场景、`Directory\Background` 在非背景场景、`*`/`AllFilesystemObjects` 在背景场景），既不归入懒加载分组也不放入 `top_level_fallback`（Explorer 原生在该场景同样不会加载它）。Shift 同步补回同样按场景作用域过滤。
+- **零丢失 `top_level_fallback`**：若某候选 handler 适用于当前场景、会被全局 `Blocked` 跳过（按名称命中了 `group`/`block` 规则），但在当前场景没有命中 `group` 规则（例如规则加了 `types`/`exts` 限制），则放入 `top_level_fallback` 在 `QueryContextMenu` 阶段同步加载并插入顶层（不静默丢失）。`action = "block"` 且命中当前场景的项才允许不显示（Shift 下仍恢复）。
+
+### FR-3b 静态菜单项标题归类 `[[rules]]` 与首帧根整理
+- `[[rules]]` 字段与校验复用 `RuleConfig`：`match`（匹配菜单显示文字，大小写不敏感，无 `*` 子串、含 `*` 通配、`|` 多模式）、`action`（`move` 默认 / `hide`）、`group`、`types`/`exts`/`ext_match`/`mode`；规则先命中先赢。
+- 执行时机：会话钩子捕获根菜单第一次 `WM_INITMENUPOPUP` 时，在窗口过程处理消息之前（首帧绘制前，零闪烁）执行一次；Shift 模式完全不执行根整理。
+- 移动实现：`RemoveMenu(root, pos, MF_BYPOSITION)` + `InsertMenuItemW(target_sub, end, ...)`，复制完整 `MENUITEMINFOW`（`fType`、`fState`、原 `wID`、`hSubMenu`、`hbmpChecked/Unchecked`、`hbmpItem`、`dwItemData` 及字符串缓冲区），**不改写命令 `wID`**，Explorer 点击后仍走原生命令分发。插入目标失败时兜底插回原位。
+- 顺序与安全约束：正序处理并用已移除偏移量补偿，同组搬入项保持原先后顺序；带 `MG_GROUP_MAGIC` 的分组项自身与分隔线永不被 `[[rules]]` 搬动；`Hide` 项日常隐藏、Shift 下仍原生可见。
+- 未命中任何 `[[rules]]` 的顶层项（包括 `打开`、`打开方式`、`剪切`、`复制`、`属性` 等原生核心项及用户常用入口）位置与文字完全不动。桌面背景等无匹配项场景下所有预建分组被裁剪，最终呈现原生菜单。
 
 ### FR-4 悬停懒加载
-- 分组子菜单在首屏 `QueryContextMenu` 结束后保持**空菜单**（不预加载任何被收纳扩展）。
+- 纯懒加载分组子菜单（无 `[[rules]]` 静态归入项的组）在首屏 `QueryContextMenu` 结束后保持**空菜单**；含静态归入项的组在首帧整理后只含这些静态项，懒加载 COM 项在展开时追加在它们之后（若两段非空中间补一条分隔线，由分隔线精修去重）。
 - 会话期 `WH_CALLWNDPROC` 钩子监听 `WM_INITMENUPOPUP`：当消息目标 `hMenu` 属于当前会话某个未加载分组子菜单时，**先置 `loaded = true` 防重入**，再依次 `CoCreateInstance` + `IShellExtInit::Initialize` + `IContextMenu::QueryContextMenu` 该分组的所有 handler，把返回的子项插入该分组 `HMENU`。
 - 懒加载子菜单填充完成后清理其子菜单内的首、尾及连续冗余分隔线。
 - 同一分组在同一次菜单会话中只填充一次；`IContextMenu` COM 引用在会话期间常驻保活，保证子菜单与命令执行有效。
@@ -99,22 +111,21 @@ MenuGlaze 的定位是原生右键菜单的「整理器与加速器」。**v0.1 
 - **NFR-3 无注入新进程、无 C 依赖**：不向其他进程注入 DLL，不使用 C/C++ 库（不依赖 MSVC CRT），纯 Rust `windows` crate 静态链接编译。
 - **NFR-4 资源与崩溃安全**：钩子必须配对释放（菜单关闭 `WM_MENUSELECT` lParam==0、180s 超时、下次 `QueryContextMenu` 三重清理）。钩子回调外层包 `catch_unwind`（release 保持 `panic="unwind"`）；外部 COM 调用一律在 `RefCell` 借用释放后执行。`HMENU` 删除/摘除严格遵循 `DestroyMenu` / `RemoveMenu` 所有权语义，零泄漏、零二次销毁。
 
-## 6. 非目标（v0.2 明确不做）
+## 6. 非目标（v0.3 明确不做）
 
 1. 不做图形界面（GUI）拖拽编辑器（列入后续版本规划，可复用 `menuglaze-core` 配置与规划引擎）。
-2. 不自绘菜单皮肤、不修改系统菜单圆角/主题色（保持原生 Windows 视觉一致性）。
+2. 不做全量菜单 owner-draw 自绘皮肤、不改系统全局菜单字体、不用 `SetWindowRgn` 改 Win10 `#32768` 圆角（避免与第三方自绘项冲突或破坏系统兼容性）；Apple 风通过分组图标、简洁分组命名、干净分隔线与紧凑分组块体现。
 3. 不接管 Arke 文件管理器内部自绘右键，不接管 DeskGlaze 顶栏/任务栏右键。
-4. 不修改静态 `shell\...` 注册表动词条目（如部分软件的静态「上传到网盘」入口），也不调整第三方扩展内部二级子菜单的内部结构。
+4. 不修改注册表静态 `shell\...` 动词定义本身（`[[rules]]` 只在内存菜单树里移动/隐藏项，不动注册表命令），也不调整第三方扩展内部二级子菜单的内部结构。
 
-## 7. 验收标准（已在 v0.2 自动化测试中执行）
+## 7. 验收标准（已在 v0.3 自动化测试中执行）
 
-1. `cargo test --workspace`（24 个测试）与 `cargo clippy --workspace --all-targets -- -D warnings` 全绿。
-2. `scripts/com_smoke.py`：合成菜单上 `QueryContextMenu` 插入分组、原模拟 ID（100/200/300/400）一个不丢、真实弹出与 Esc 关闭正常。
-3. `scripts/real_menu_e2e.py`（真实 Shell `IContextMenu` + 本机 7-Zip/Bandizip/网盘/夸克）：
+1. `cargo test --workspace` 与 `cargo clippy --workspace --all-targets -- -D warnings` 全绿（覆盖 SDF 图标 alpha/抗锯齿像素校验、`arrange_root_menu` 保留 `wID`/子菜单句柄与空组裁剪、文件/文件夹/背景多场景自适应 `plan_lazy`）。
+2. `scripts/real_menu_e2e.py`（真实 Shell `IContextMenu` + 本机 7-Zip/Bandizip/夸克/百度网盘/火绒等）：
    - Blocked 生效的新进程首屏菜单不含 7-Zip/Bandizip 顶层项；
-   - MenuGlaze 插入带非空 `hbmpItem` 的分组项，位于索引 > 0（不抢「打开」），展开前子菜单项数为 0；
-   - 触发 `WM_INITMENUPOPUP` 后子菜单加载出真实 7-Zip、Bandizip 与网盘条目，命令 ID 落在预留区间；
-   - `GetCommandString` 能经 MenuGlaze 路由从第三方 handler 取回真实动词（如 `SevenZipOpen`）；
-   - 物理按住 Shift 时无分组、被跳过的扩展补回顶层；
-   - `cmenu uninstall` 后 `Blocked` 精确回到用户原有集合（零误删），再 `install` 恢复原托管集合。
-4. `scripts/bench_first_screen.py`：给出懒加载开启与传统全量同步首屏耗时对比，且测试结束 `Blocked` 精确恢复。
+   - 5 个 Apple 风图标分组项 `hbmpItem` 非空、位于索引 > 0 且成块；纯懒加载组展开前子菜单项数为 0；
+   - 根菜单 `WM_INITMENUPOPUP` 后静态项（上传到夸克网盘、ToDesk、微信隔空传送）搬入对应分组且原 `wID` 精确保留、顶层不再残留、无相邻重复分隔线；
+   - 分组 `WM_INITMENUPOPUP` 后懒加载追加真实 7-Zip/Bandizip/网盘条目，`GetCommandString` 能取回真实动词（如 `SevenZipOpen`）；
+   - 物理按住 Shift 时无分组、被跳过的扩展补回顶层、静态项保留在原生顶层；
+   - `cmenu uninstall` 后 `Blocked` 精确回到用户原有集合（零误删），再 `install` 恢复原托管集合，进程正常退出码 0。
+3. `scripts/bench_first_screen.py`：给出懒加载开启与传统全量同步首屏耗时对比（v0.3 实测 335.6 → 263.5 ms，省 21.5%），且测试结束 `Blocked` 精确恢复。

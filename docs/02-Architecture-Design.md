@@ -1,16 +1,17 @@
-# MenuGlaze 系统架构与详细设计（v0.2）
+# MenuGlaze 系统架构与详细设计（v0.3）
 
-对应需求基线：`docs/01-Requirements-SRS.md` (v0.2)
+对应需求基线：`docs/01-Requirements-SRS.md` (v0.3)
 
-## 1. v0.1 → v0.2 架构演进
+## 1. v0.1 → v0.2 → v0.3 架构演进
 
-| 维度 | v0.1（已废弃方案） | v0.2（当前架构：懒加载代理） |
-| --- | --- | --- |
-| 介入时机 | `WM_INITMENUPOPUP`（所有扩展已加载并执行完 QCM 之后） | `HKCU Blocked` 提前跳过加载 + `QueryContextMenu` 建分组占位 + 子菜单 `WM_INITMENUPOPUP` 懒加载 |
-| 首屏第三方 DLL 开销 | 100% 照常加载执行，冷启提速无效 | 被收纳 CLSID 的 DLL 首屏完全不加载 |
-| 分组外观 | 纯文字、硬塞索引 0 | `hbmpItem` 图标 + `after_open` 独立成块 + 干净分隔线 + 嵌套子分组 |
-| 命令执行 | 原生项 ID 未动，Explorer 直接执行 | 未动项仍由 Explorer 执行；懒加载项按预留区间路由给 MenuGlaze，再转发对应 handler |
-| Shift 行为 | 透传原生（原生包含全部扩展） | MenuGlaze 同步加载被 Blocked 跳过的扩展补回顶层 |
+| 维度 | v0.1（已废弃方案） | v0.2（懒加载代理） | v0.3（当前架构：自适应分类 + Apple 风图标） |
+| --- | --- | --- | --- |
+| 介入时机 | `WM_INITMENUPOPUP`（扩展已全部执行完） | `HKCU Blocked` 跳过 + QCM 占位 + 子菜单 `WM_INITMENUPOPUP` 懒加载 | 在 v0.2 基础上增加**根菜单首帧 `WM_INITMENUPOPUP` 前置整理**（静态归类 + 空组裁剪） |
+| 首屏第三方 DLL 开销 | 100% 照常加载 | 被收纳 CLSID 的 DLL 首屏不加载 | 默认覆盖 15 个 CLSID（含压缩、网盘、QQ、火绒、LockHunter、格式工厂等） |
+| 静态菜单项归类 | 支持但太晚 | 不做（`planner.rs` 闲置） | `[[rules]]` 复用 `planner::plan_menu` 按标题归类，保留原 `wID`/图标/子菜单 |
+| 场景作用域自适应 | 无 | 仅 `types`/`exts`/`mode` | 增加 `candidate_applies_to_scene` 按注册 scope 过滤（`Directory`/`Background` 等） |
+| 分组外观 | 纯文字、硬塞索引 0 | stock 图标 + `after_open` 成块 | 自绘 Apple SF Symbols 风 SDF 抗锯齿线性图标 + 空组自动裁剪 + 分隔线精修 |
+| 命令执行 | 原生项未动 | 懒加载项按区间代理转发 | 懒加载项代理转发；静态搬入项 `wID` 不变由 Explorer 原生执行 |
 
 ## 2. 总体数据流
 
@@ -48,16 +49,27 @@
 │     │         插入顶层 indexmenu 起；分配槽位、记入 live_handlers；不装钩子 │
 │     └── 分支 B：正常懒加载                                                │
 │           ├── top_level_fallback 同步补回顶层（零丢失兜底）                 │
-│           ├── 为存活分组创建子 HMENU，分配每 handler 的 LazySlot(slot)      │
-│           ├── 嵌套子分组挂入父分组菜单；顶层分组按 position 成块插入         │
-│           │   （wID=0，MIIM_BITMAP 图标，MG_GROUP_MAGIC，上下分隔线）        │
-│           └── 保存 LazySession 到 TLS；有分组则安装会话 WH_CALLWNDPROC 钩子 │
+│           ├── 预建分组集合 = plan 存活组 ∪ [[rules]] Move 目标组（含祖先链） │
+│           ├── 创建子 HMENU，分配每 handler 的 LazySlot(slot)               │
+│           ├── 嵌套子分组挂父组；顶层分组按 position 成块插入                 │
+│           │   （wID=0，SDF 自绘图标，MG_GROUP_MAGIC，上下分隔线）           │
+│           └── 保存 LazySession（含 cfg/scene/group_submenus/root_arranged） │
 │     返回 HRESULT(reserved)（reserved = next_slot * per_span）              │
+│          │                                                               │
+│          ▼                                                               │
+│   根菜单首次 WM_INITMENUPOPUP（CallWndProc 先于窗口过程执行，零闪烁）       │
+│     └── ensure_root_arranged → arrange_root_menu                           │
+│           ├── plan_menu 按 [[rules]] 匹配根菜单顶层标题（跳过 MG_GROUP_MAGIC）│
+│           ├── Move: RemoveMenu + InsertMenuItemW 原样搬入分组（保留 wID/图标）│
+│           ├── Hide: RemoveMenu 移除（Shift 下不跑整理，天然仍可见）          │
+│           ├── 自底向上多轮裁剪空组（无子项且 handlers 为空），DestroyMenu   │
+│           └── tidy_submenu_separators(root) 折叠相邻/去首尾分隔线           │
 │          │                                                               │
 │          ▼                                                               │
 │   用户悬停展开某分组子菜单 ──WM_INITMENUPOPUP──► 会话钩子（CallWndProc）    │
 │     └── lazy::on_init_menu_popup(group_hmenu)                              │
-│           ├── 标记 loaded=true 防重入，摘出上下文并释放 RefCell 借用       │
+│           ├── 确保根整理已完成；若组已因空被裁则 groups 查无此项直接返回     │
+│           ├── 标记 loaded=true 防重入；若已有静态归入项且待加载非空则补分隔线│
 │           ├── 循环：create_initialized_icm(clsid) → QueryContextMenu      │
 │           │   （idcmdfirst + slot*per_span .. +per_span-1）               │
 │           ├── 把 IContextMenu 引用写回 session.live_handlers[slot]         │
@@ -87,18 +99,18 @@ MenuGlaze/
 ├── crates/
 │   ├── menuglaze-core/         # 纯逻辑、零 Win32 依赖
 │   │   └── src/
-│   │       ├── config.rs       # Config / LazyConfig / GroupConfig(icon,position) / HandlerRuleConfig
-│   │       ├── lazy_plan.rs    # HandlerCandidate、plan_lazy、desired_blocked_clsids、normalize_clsid
+│   │       ├── config.rs       # Config / LazyConfig / GroupConfig(icon,position) / RuleConfig / HandlerRuleConfig
+│   │       ├── lazy_plan.rs    # HandlerCandidate、candidate_applies_to_scene、plan_lazy、desired_blocked_clsids
 │   │       ├── context.rs      # SceneContext / SceneKind
 │   │       ├── matcher.rs      # * 通配与 | 多模式匹配
-│   │       └── planner.rs      # v0.1 旧纯函数规划器（保留兼容配置结构解析与测试）
+│   │       └── planner.rs      # CompiledConfig / plan_menu：标题规则匹配引擎（v0.3 复用于根菜单首帧静态归类）
 │   ├── menuglaze-shell/        # cdylib：menuglaze_shell.dll
 │   │   └── src/
 │   │       ├── lib.rs          # DllMain、DllGetClassObject、DllCanUnloadNow、DllRegister/UnregisterServer
 │   │       ├── com.rs          # #[implement(IShellExtInit, IContextMenu3)] 实现与类工厂
-│   │       ├── lazy.rs         # LazySession、分组布局、懒加载填充、命令/自绘转发、Shift 全量加载
+│   │       ├── lazy.rs         # LazySession、分组布局、arrange_root_menu 首帧整理、懒加载填充、命令/自绘转发
 │   │       ├── hook.rs         # 会话期 WH_CALLWNDPROC 钩子（WM_INITMENUPOPUP / WM_MENUSELECT）
-│   │       ├── icons.rs        # SHGetStockIconInfo/ExtractIconExW → 32bpp DIB HBITMAP + Mutex 缓存
+│   │       ├── icons.rs        # 纯 Rust SDF 矢量图标渲染器（8x8 超采样预乘 BGRA）+ stock/外部图标回退缓存
 │   │       ├── config_store.rs # 返回 Arc<Config>，按 mtime/size 缓存与坏配置降级
 │   │       └── registry.rs     # HKCU COM 注册、handlers 枚举、CLSID 解析、托管 Blocked 账本同步
 │   └── cmenu-cli/              # bin：cmenu.exe（install/uninstall/sync/status/check/restart-explorer）
@@ -153,10 +165,17 @@ MenuGlaze 注册了 `*`、`Directory`、`Directory\Background`、`Drive` 四个�
   - `GetTickCount` 超过 180 秒：兜底清理，防止异常未关闭路径残留。
 - 注意 Shift 模式不安装会话钩子（同步补回不需要监听展开），但 `Shift` 下 `InvokeCommand` 依赖 `SESSION` 中 `live_handlers`——会话保留在 TLS 中直到下次 `QueryContextMenu` 开头 `clear_session()` 清理，期间 `live_handlers` 保持 COM 对象存活可供点击。
 
-### 4.6 图标位图缓存（icons.rs）
-- 内置别名映射到 `SHSTOCKICONID`：`archive→SIID_ZIPFILE(105)`、`cloud→SIID_WORLD(13)`、`folder→3`、`folder_open→4`、`link→29`、`tools→106`、`share→28`、`internet→104`、`package→57`；`"stock:N"` 直接解析编号。
-- `SHGetStockIconInfo` / `ExtractIconExW` 拿到 `HICON` 后，画进 `biHeight = -size`（top-down）、32bpp、`biCompression = BI_RGB(0)` 的 `CreateDIBSection`（先清零像素内存保证透明背景），`DeleteObject` 原 `HICON` 用 `DestroyIcon` 释放。
-- 生成的 `HBITMAP` 存于进程级 `Mutex<HashMap<String, isize>>`（存整数地址避免 `Send` 限制），菜单项引用该缓存句柄；菜单销毁不会销毁 `hbmpItem`，进程内复用零 GDI 泄漏。
+### 4.6 自绘线性图标与位图缓存（icons.rs）
+- 内置 SF 风图标（`BuiltinIcon`：`Archive` / `Cloud` / `Share` / `Shield` / `Tools`）在 0..100 逻辑坐标系定义 `stroke_sdf`：基于线段/折线距离、圆角矩形 SDF、圆环距离以及平滑并集 `smin`/交集 `smax`（云朵轮廓圆平滑连接 + 平底切割），笔画端点与转角自然呈圆头。
+- 渲染分辨率 `N = size * 8`（`size = clamp(SM_CXMENUCHECK, 16, 32)`），逐子像素计算距离得到 1 子像素宽的平滑覆盖率，8×8 box filter 降采样得到每输出像素 64 级 alpha；颜色为预乘 RGB（`channel * coverage`），打包为 `u32` 小端 BGRA 直接 `memcpy` 进 `CreateDIBSection(None, ...)` 的 `biHeight = -size` 32bpp 缓冲，无需 DC/`DrawIconEx` 转换，透明区域零黑边。
+- 非内置图标（`stock:N`、外部路径、`folder` 等 stock 别名）仍走 `SHGetStockIconInfo` / `ExtractIconExW` → `DrawIconEx` 画入 DIB 路径。
+- 生成的 `HBITMAP` 统一存于进程级 `Mutex<HashMap<String, isize>>` 缓存（存整数地址避免 `Send` 限制），菜单项引用缓存句柄；菜单销毁不会销毁 `hbmpItem`，进程内复用零 GDI 泄漏。
+
+### 4.7 根菜单首帧整理的所有权与生命周期安全（arrange_root_menu）
+- `WH_CALLWNDPROC` 在窗口过程收到 `WM_INITMENUPOPUP` **之前**运行，因此在根菜单首次绘制前完成所有搬动、裁剪和分隔线清理，用户不会看到条目跳动或空组闪现。
+- 搬动 `hSubMenu` 的项只能用 `RemoveMenu`（仅分离菜单项，不销毁子菜单句柄），严禁 `DeleteMenu`（会连带销毁子菜单）。重插入时 `fMask` 显式包含 `MIIM_FTYPE|MIIM_STATE|MIIM_ID|MIIM_SUBMENU|MIIM_CHECKMARKS|MIIM_DATA|MIIM_BITMAP`（非 owner-draw 项再加 `MIIM_STRING`），保证原生命令 ID 与外观零丢失。
+- 裁剪空组时通过「扫描父菜单项 `hSubMenu` 句柄值匹配」定位父菜单中的索引（不依赖可能已因兄弟项移除而变化的缓存索引），`RemoveMenu` 后 `DestroyMenu` 孤立子菜单，并同步从 `session.groups` / `group_parents` / `group_submenus` 移除，避免后续对该句柄触发懒加载或二次销毁。
+- 配置与场景缓存于 `LazySession.cfg` / `session.scene`（QCM 时 `Arc<Config>` 克隆），根整理过程不读取注册表、不做文件 IO、不调用外部 COM（全程 `BUSY=true` 保护），毫秒级完成。
 
 ## 5. 工具链、构建与配置查找
 
@@ -176,10 +195,10 @@ MenuGlaze 注册了 `*`、`Directory`、`Directory\Background`、`Drive` 四个�
 
 | 层级 | 载体 | 覆盖点 |
 | --- | --- | --- |
-| Rust 单元与集成测试 | `cargo test --workspace`（24 个测试） | 配置校验、通配符、`plan_lazy`（keep 优先、场景不匹配 fallback 零丢失、嵌套祖先存活）、`desired_blocked_clsids`、命令区间路由数学、`HMENU` 插入索引/分隔线整理/`MG_GROUP_MAGIC` 幂等清理、图标生成与缓存 |
+| Rust 单元与集成测试 | `cargo test --workspace` | 配置校验、通配符、`plan_lazy`（含 `candidate_applies_to_scene` 多作用域过滤、文件/文件夹/背景真实候选集规划）、SDF 图标不透明/半透明像素校验、`arrange_root_menu` 原 `wID`/子菜单保留与空组裁剪、命令区间路由与分隔线幂等清理 |
 | 静态检查 | `cargo clippy --workspace --all-targets -- -D warnings` | 零警告门禁 |
 | COM 冒烟 | `python scripts/com_smoke.py` | 合成菜单 `QueryContextMenu` 插分组、原命令 ID 保留、真实弹出关闭 |
-| 真实 Shell 端到端 | `python scripts/real_menu_e2e.py` | 真实第三方扩展首屏跳过、图标 `hbmpItem` 非空、位置与懒加载空子菜单、钩子触发后真实加载、`GetCommandString` 转发验证、Shift 全量还原、`uninstall` 托管 `Blocked` 精确清除且零误删用户值、`install` 恢复 |
+| 真实 Shell 端到端 | `python scripts/real_menu_e2e.py` | 真实第三方扩展首屏跳过、5 个 SF 风图标分组齐全、`wID` 保留搬入静态项、纯懒加载组空子菜单与展开追加、`GetCommandString` 路由、Shift 原生还原、`uninstall`/`install` 托管 Blocked 精确差量、退出码 0 + PNG 截屏 |
 | 性能基准 | `bench_coldstart.py` / `bench_first_screen.py` | 独立进程扩展冷启排行；Blocked 开/关 10 进程首屏 QCM 中位数对比（`finally` 精确恢复 Blocked） |
 
 > 兼容性排障记录：若系统安装了 Arke 且开启 `open_folders_in_arke`（接管 `HKCU\Software\Classes\Folder\shell\open\command`），直接拉起独立 `explorer.exe` 文件夹窗口会被 Arke 接管。因此 E2E 测试直接通过 `SHCreateItemFromParsingName` + `IShellItem::BindToHandler(BHID_SFUIObject)` 获取真实 Shell `IContextMenu`/`IDataObject` 验证，不干扰桌面软件。
@@ -187,5 +206,5 @@ MenuGlaze 注册了 `*`、`Directory`、`Directory\Background`、`Drive` 四个�
 ## 7. 已知边界与后续可扩展点
 
 - `Blocked` 是 CLSID 粒度的全局壳扩展开关，因此「仅文件场景收纳、目录场景同步补回顶层」的目录场景仍需在 `QueryContextMenu` 同步加载一次补回项；追求极致首屏速度的用户可给规则去掉 `types` 限制使其全场景进懒加载分组。
-- 静态 `shell\...` 注册表菜单项（非 COM `ContextMenuHandlers`）不走 `Blocked`；它们首屏不需要加载扩展 DLL，速度本身较快，因此保留原生位置。
+- 静态 `shell\...` 注册表菜单项（非 COM `ContextMenuHandlers`）不走 `Blocked`；它们首屏不需要加载扩展 DLL，速度本身较快，v0.3 通过 `[[rules]]` 在内存菜单首帧前按标题归类（不写注册表、不改原 `wID`），未命中规则的原生静态项保留原位。
 - `HandleMenuMsg2` 目前对已实例化 handler 做广播转发，若后续个别自绘扩展有特殊性能要求，可按 `WM_DRAWITEM`/`WM_MEASUREITEM` 的 `itemID` 区间精确分发。

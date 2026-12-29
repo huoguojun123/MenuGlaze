@@ -1,24 +1,27 @@
 # -*- coding: utf-8 -*-
 """
-MenuGlaze v0.2「懒加载秒弹 + 美化分组」真实 Shell 右键菜单端到端测试（不干扰 Arke / DeskGlaze）。
+MenuGlaze v0.3「懒加载 + 自适应分类 + Apple 风排版图标」真实 Shell 右键菜单端到端测试（不干扰 Arke / DeskGlaze）。
 
 验证内容：
 1. HKCU Blocked 生效后，新进程中原生 Shell 首屏菜单已不再包含被收纳的第三方扩展（首屏跳过其 DLL 加载）。
-2. MenuGlaze QueryContextMenu 插入带图标（hbmpItem 非空）、带独立分隔线的分组项，位置不抢「打开」，且此时分组子菜单为空（真懒加载）。
-3. 模拟 WM_INITMENUPOPUP 触发会话钩子后，分组子菜单现场加载出真实的 7-Zip / Bandizip / 网盘等条目；
+2. MenuGlaze QueryContextMenu 插入带 Apple 自绘图标（hbmpItem 非空）、带独立分隔线的分组项，位置不抢「打开」。
+3. 根菜单首次 WM_INITMENUPOPUP 触发首帧前整理：命中 [[rules]] 的静态菜单项（如上传到夸克网盘）被搬入对应分组，
+   且原 wID 完整保留；空分组被自动裁剪；根菜单无相邻重复分隔线；系统核心项位置与文字不动。
+4. 分组子菜单 WM_INITMENUPOPUP 现场懒加载 COM handler（追加在已归入的静态项之后），
    并通过 GetCommandString 验证命令 ID 区间路由与转发正常。
-4. Shift 模式下不建分组，同步把被 Blocked 跳过的扩展加载回顶层。
-5. `cmenu uninstall` 只删除 MenuGlaze 托管的 Blocked 值，不碰用户原有 Blocked 值；随后重新 install 恢复可用状态。
+5. Shift 模式下不建分组、不搬动静态项，并把被 Blocked 跳过的扩展同步加载回顶层。
+6. `cmenu uninstall` 只删除 MenuGlaze 托管的 Blocked 值，不碰用户原有 Blocked 值；随后重新 install 恢复可用状态。
 """
 import collections
 import ctypes
 import ctypes.wintypes as wt
 from ctypes import byref, c_void_p
-import json
 import struct
 import subprocess
+import sys
 import threading
 import time
+import zlib
 from pathlib import Path
 import winreg
 
@@ -239,11 +242,28 @@ def screenshot_window(hwnd, out_path):
     row_size = ((w * 32 + 31) // 32) * 4
     pixel_bytes = row_size * h
     buf = (ctypes.c_ubyte * pixel_bytes)()
-    bih = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 32, 0, pixel_bytes, 0, 0, 0, 0)
+    bih = struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 32, 0, pixel_bytes, 0, 0, 0, 0)
     got = gdi32.GetDIBits(hdc_screen, hbmp, 0, h, buf, bih, 0)
     assert got > 0, "GetDIBits failed"
-    bf = struct.pack("<2sIHHI", b"BM", 14 + 40 + pixel_bytes, 0, 0, 54)
-    Path(out_path).write_bytes(bf + bih + bytes(buf))
+    raw = bytearray()
+    for y in range(h):
+        row = buf[y * row_size:(y + 1) * row_size]
+        raw.append(0)
+        for x in range(w):
+            b, g, r = row[x * 4:x * 4 + 3]
+            raw.extend((r, g, b))
+
+    def chunk(tag, payload):
+        c = tag + payload
+        return struct.pack(">I", len(payload)) + c + struct.pack(">I", zlib.crc32(c))
+
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+        + chunk(b"IEND", b"")
+    )
+    Path(out_path).write_bytes(png)
     gdi32.DeleteObject(hbmp)
     gdi32.DeleteDC(hdc_mem)
     user32.ReleaseDC(None, hdc_screen)
@@ -303,9 +323,10 @@ def main():
     sample = test_dir / "sample-archive.zip"
     sample.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
     temp_dir = Path.home() / "AppData" / "Local" / "Temp"
-    shot_root = str(temp_dir / "mg_v2_root.bmp")
-    shot_group = str(temp_dir / "mg_v2_compress_submenu.bmp")
-    shot_shift = str(temp_dir / "mg_v2_shift.bmp")
+    shot_root = str(temp_dir / "mg_v3_root.png")
+    shot_group = str(temp_dir / "mg_v3_compress_submenu.png")
+    shot_cloud = str(temp_dir / "mg_v3_cloud_submenu.png")
+    shot_shift = str(temp_dir / "mg_v3_shift.png")
 
     pidl_folder, icm, ido, keepalive_psi = get_shell_objects(sample)
     hmenu_base, base_ms = build_native_menu(icm)
@@ -350,46 +371,95 @@ def main():
     print(f"MenuGlaze QueryContextMenu 返回预留命令偏移 = {qcm_hr}")
     assert qcm_hr > 0, "懒加载分组模式应预留非零命令 ID 区间"
 
-    g_compress = find_group_top(hmenu_normal, "压缩与解压")
-    g_cloud = find_group_top(hmenu_normal, "网盘与分享")
-    assert g_compress and g_cloud, "未找到预期分组项"
-    assert g_compress["sub"] and g_cloud["sub"], "分组项缺少子菜单句柄"
-    assert g_compress["bmp"] != 0 and g_cloud["bmp"] != 0, f"分组图标 hbmpItem 为空: {g_compress['bmp']}, {g_cloud['bmp']}"
+    group_titles_expected = ["压缩与解压", "网盘与同步", "分享与互传", "安全与解锁", "实用工具"]
+    group_map = {}
+    for gt in group_titles_expected:
+        g = find_group_top(hmenu_normal, gt)
+        if g is not None:
+            assert g["sub"], f"{gt} 缺少子菜单句柄"
+            assert g["bmp"] != 0, f"{gt} 苹果风自绘图标 hbmpItem 为空"
+        group_map[gt] = g
+    g_compress = group_map["压缩与解压"]
+    g_cloud_pre = group_map["网盘与同步"]
+    assert g_compress and g_cloud_pre, "未找到压缩与解压 / 网盘与同步分组"
 
-    # 检查位置：不抢索引 0 的「打开」位置，且紧跟在打开区之后
-    n_top = user32.GetMenuItemCount(c_void_p(hmenu_normal))
-    top_seq = []
-    for i in range(n_top):
+    # 记录首帧整理前根菜单上的静态项 (title, wID)，验证整理后搬入分组且原 wID 保留
+    pre_arrange_root = []
+    for i in range(user32.GetMenuItemCount(c_void_p(hmenu_normal))):
         it = get_item_info(hmenu_normal, i)
-        top_seq.append(("---" if it["is_sep"] else (it["title"] or f"#{it['wID']}")))
-    print("首屏整理后顶层顺序：")
-    for i, t in enumerate(top_seq):
-        print(f"  {i:2d}. {t}")
-    comp_pos = next(i for i in range(n_top) if (get_item_info(hmenu_normal, i) or {}).get("title") == "压缩与解压")
-    assert comp_pos > 0, "分组不应硬塞在菜单第 0 位"
-    assert user32.GetMenuItemCount(c_void_p(g_compress["sub"])) == 0, "展开前压缩分组子菜单应为空（懒加载）"
-    assert user32.GetMenuItemCount(c_void_p(g_cloud["sub"])) == 0, "展开前网盘分组子菜单应为空（懒加载）"
-    print(f"[3] 分组带图标（bmp={g_compress['bmp']}, {g_cloud['bmp']}）、位于索引 {comp_pos}、展开前子菜单为空（真懒加载）")
+        if it and not it["is_sep"] and it["title"]:
+            pre_arrange_root.append((it["title"], it["wID"], it["sub"]))
 
-    # 通过 SendMessage 触发 WM_INITMENUPOPUP -> 经过 WH_CALLWNDPROC 钩子懒加载
+    comp_pos = next(i for i in range(user32.GetMenuItemCount(c_void_p(hmenu_normal)))
+                    if (get_item_info(hmenu_normal, i) or {}).get("title") == "压缩与解压")
+    assert comp_pos > 0, "分组不应硬塞在菜单第 0 位"
+    assert user32.GetMenuItemCount(c_void_p(g_compress["sub"])) == 0, "展开前压缩分组子菜单应为空（纯懒加载）"
+
+    # 触发根菜单 WM_INITMENUPOPUP -> 首帧前整理（标题归类 + 空组裁剪 + 分隔线精修）
     hwnd_msg = user32.CreateWindowExW(0, "Static", "mg_msg", 0, 0, 0, 10, 10, None, None, None, None)
+    user32.SendMessageW(hwnd_msg, WM_INITMENUPOPUP, hmenu_normal, 0)
+
+    group_map_after = {gt: find_group_top(hmenu_normal, gt) for gt in group_titles_expected}
+    n_after_root = user32.GetMenuItemCount(c_void_p(hmenu_normal))
+    top_seq_after = []
+    for i in range(n_after_root):
+        it = get_item_info(hmenu_normal, i)
+        top_seq_after.append(("---" if it["is_sep"] else (it["title"] or f"#{it['wID']}")))
+    print("\n首帧根整理后顶层顺序：")
+    for i, t in enumerate(top_seq_after):
+        print(f"  {i:2d}. {t}")
+    for i in range(1, len(top_seq_after)):
+        assert not (top_seq_after[i] == "---" and top_seq_after[i - 1] == "---"), "根菜单存在相邻重复分隔线"
+    assert top_seq_after[0] != "---" and top_seq_after[-1] != "---", "根菜单首尾不应有孤立分隔线"
+    for gt in group_titles_expected:
+        assert group_map_after.get(gt) is not None, f"根整理后存活分组缺失: {gt}"
+        assert gt in top_seq_after, f"根菜单顶层顺序列表缺少分组: {gt}"
+
+    moved_checked = []
+    for title, wid, _sub in pre_arrange_root:
+        target_group = None
+        if "上传到" in title and "网盘" in title:
+            target_group = group_map_after.get("网盘与同步")
+        elif ("ToDesk" in title) or ("隔空传送" in title) or ("通过QQ发送" in title):
+            target_group = group_map_after.get("分享与互传")
+        if target_group is None:
+            continue
+        found_in_sub = False
+        for i in range(user32.GetMenuItemCount(c_void_p(target_group["sub"]))):
+            sit = get_item_info(target_group["sub"], i)
+            if sit and sit["title"] == title and sit["wID"] == wid:
+                found_in_sub = True
+                break
+        assert found_in_sub, f"静态项 {title} (wID={wid}) 未保留原 wID 移入目标分组"
+        still_top = any((get_item_info(hmenu_normal, i) or {}).get("title") == title for i in range(n_after_root))
+        assert not still_top, f"已归入分组的静态项 {title} 仍残留在根菜单顶层"
+        moved_checked.append((title, wid))
+
+    g_cloud_after = group_map_after["网盘与同步"]
+    cloud_cnt_before_lazy = user32.GetMenuItemCount(c_void_p(g_cloud_after["sub"])) if g_cloud_after else 0
+    print(f"[3] 分组图标全部非空，首帧根整理完成：静态项保留原 wID 搬入 -> {moved_checked}；网盘组懒加载前已有 {cloud_cnt_before_lazy} 项")
+
+    # 触发分组子菜单 WM_INITMENUPOPUP 懒加载
     t0 = time.perf_counter()
     user32.SendMessageW(hwnd_msg, WM_INITMENUPOPUP, g_compress["sub"], 0)
     t_compress_ms = (time.perf_counter() - t0) * 1000.0
-    user32.SendMessageW(hwnd_msg, WM_INITMENUPOPUP, g_cloud["sub"], 0)
+    if g_cloud_after:
+        user32.SendMessageW(hwnd_msg, WM_INITMENUPOPUP, g_cloud_after["sub"], 0)
     user32.DestroyWindow(hwnd_msg)
 
     comp_cnt = user32.GetMenuItemCount(c_void_p(g_compress["sub"]))
-    cloud_cnt = user32.GetMenuItemCount(c_void_p(g_cloud["sub"]))
-    print(f"[4] 首次展开懒加载：压缩子菜单 {comp_cnt} 项（耗时 {t_compress_ms:.1f} ms），网盘子菜单 {cloud_cnt} 项")
-    assert comp_cnt > 0 and cloud_cnt > 0, "懒加载展开后子菜单仍为空！"
+    cloud_cnt = user32.GetMenuItemCount(c_void_p(g_cloud_after["sub"])) if g_cloud_after else 0
+    print(f"[4] 首次展开懒加载：压缩子菜单 {comp_cnt} 项（耗时 {t_compress_ms:.1f} ms），网盘子菜单 {cloud_cnt} 项（懒加载前 {cloud_cnt_before_lazy} 项）")
+    assert comp_cnt > 0, "压缩子菜单懒加载后仍为空！"
+    if g_cloud_after:
+        assert cloud_cnt > cloud_cnt_before_lazy, "网盘组展开后未追加懒加载 COM 扩展条目"
 
     comp_rows = dump_items(g_compress["sub"])
-    cloud_rows = dump_items(g_cloud["sub"])
+    cloud_rows = dump_items(g_cloud_after["sub"]) if g_cloud_after else []
     comp_titles = [it["title"] for _, it in comp_rows if it["title"]]
     cloud_titles = [it["title"] for _, it in cloud_rows if it["title"]]
     print("压缩与解压子菜单内容预览:", comp_titles[:16])
-    print("网盘与分享子菜单内容预览:", cloud_titles[:16])
+    print("网盘与同步子菜单内容预览:", cloud_titles[:16])
     assert any("7-zip" in t.lower() for t in comp_titles), "压缩分组中未懒加载出 7-Zip 条目"
 
     # 命令 ID 区间与 GetCommandString 转发验证（非破坏性验证命令路由命中正确 handler）
@@ -420,6 +490,9 @@ def main():
     print(f"根菜单截屏已保存: {shot_root} {rect1}")
     rect2 = popup_and_capture(g_compress["sub"], shot_group)
     print(f"压缩分组展开内容截屏已保存: {shot_group} {rect2}")
+    if g_cloud_after:
+        popup_and_capture(g_cloud_after["sub"], shot_cloud)
+        print(f"网盘分组展开内容截屏已保存: {shot_cloud}")
 
     # 非零命令 ID 零丢失核对（懒加载填充后，子菜单内 ID 保留）
     post_ids = collections.Counter(it["wID"] for d, it in dump_items(hmenu_normal) if d > 0 and it["wID"] != 0)
@@ -448,9 +521,13 @@ def main():
         if not (get_item_info(hmenu_shift, i) or {}).get("is_sep")
     ]
     top_shift = [t for t in top_shift if t]
-    assert "压缩与解压" not in top_shift and "网盘与分享" not in top_shift, "Shift 下不应出现懒加载分组"
+    for gt in group_titles_expected:
+        assert gt not in top_shift, f"Shift 下不应出现懒加载分组 {gt}"
     has_restored = any("7-zip" in t.lower() or "bandizip" in t.lower() for t in top_shift)
     assert has_restored, f"Shift 下未把被 Blocked 的压缩扩展同步补回顶层: {top_shift[:25]}"
+    # Shift 下静态项保留在原生顶层位置，不被 [[rules]] 搬走
+    for title, _wid in [(m[0], m[1]) for m in moved_checked]:
+        assert title in top_shift, f"Shift 下静态项 {title} 未保留在顶层"
     print(f"[5] Shift 全量模式通过：分组消失，被跳过的扩展已同步补回顶层（{top_shift[:18]}）")
     popup_and_capture(hmenu_shift, shot_shift)
     user32.DestroyMenu(c_void_p(hmenu_shift))
@@ -479,10 +556,17 @@ def main():
 
     shell32.ILFree(pidl_folder)
     ole32.CoUninitialize()
-    print("\nREAL MENU V0.2 E2E PASSED")
+    print("\nREAL MENU V0.3 E2E PASSED")
     print(f"SHOT_ROOT={shot_root}")
     print(f"SHOT_GROUP={shot_group}")
+    print(f"SHOT_CLOUD={shot_cloud}")
     print(f"SHOT_SHIFT={shot_shift}")
+    # 直接结束进程（绕过 ExitProcess 阶段第三方 shell DLL 的 DllMain DETACH 崩溃与 Python finalize）
+    sys.stdout.flush()
+    sys.stderr.flush()
+    kernel32.GetCurrentProcess.restype = wt.HANDLE
+    kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+    kernel32.TerminateProcess(kernel32.GetCurrentProcess(), 0)
 
 
 if __name__ == "__main__":

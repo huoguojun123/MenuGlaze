@@ -7,5 +7,8 @@ pub mod planner;
 
 pub use config::{Config, ConfigError};
 pub use context::{SceneContext, SceneKind};
-pub use lazy_plan::{desired_blocked_clsids, plan_lazy, HandlerCandidate, LazyPlan, LazyPlanGroup};
+pub use lazy_plan::{
+    candidate_applies_to_scene, desired_blocked_clsids, plan_lazy, HandlerCandidate, LazyPlan,
+    LazyPlanGroup,
+};
 pub use planner::{plan_menu, CompiledConfig, MenuItemMeta, MenuPlan, Placement, PlannedGroup};

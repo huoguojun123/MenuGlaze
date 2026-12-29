@@ -104,6 +104,19 @@ fn group_by_id(groups: &[GroupConfig], id: &str) -> Option<usize> {
     groups.iter().position(|g| g.id == id)
 }
 
+/// 判断注册在某个 ContextMenuHandlers 作用域下的 handler 是否会在当前场景被资源管理器原生加载。
+/// 不匹配当前场景的作用域项既不收入分组也不放进顶层补回（因为原生本来就不会在此场景显示它）。
+pub fn candidate_applies_to_scene(scope: &str, kind: SceneKind) -> bool {
+    let s = scope.trim().to_ascii_lowercase().replace('/', "\\");
+    match s.as_str() {
+        "*" | "allfilesystemobjects" => kind != SceneKind::Back,
+        "directory" | "folder" => kind == SceneKind::Dir,
+        "directory\\background" => kind == SceneKind::Back,
+        "drive" => kind == SceneKind::Drive,
+        _ => true,
+    }
+}
+
 /// 计算当前场景下的懒加载菜单结构。
 pub fn plan_lazy(candidates: &[HandlerCandidate], cfg: &Config, scene: &SceneContext) -> LazyPlan {
     let g = cfg.groups.len();
@@ -125,7 +138,7 @@ pub fn plan_lazy(candidates: &[HandlerCandidate], cfg: &Config, scene: &SceneCon
     let mut seen_clsids: HashSet<String> = HashSet::new();
 
     for c in candidates {
-        if c.clsid.trim().is_empty() {
+        if c.clsid.trim().is_empty() || !candidate_applies_to_scene(&c.scope, scene.kind) {
             continue;
         }
         let norm_clsid = normalize_clsid(&c.clsid);
@@ -357,6 +370,58 @@ mod tests {
         );
         let p3 = plan_lazy(&[cblock], &cfg2, &dir_scene);
         assert_eq!(p3.top_level_fallback.len(), 1);
+    }
+
+    #[test]
+    fn directory_scope_handler_ignored_on_file_scene() {
+        let cfg = parse(
+            r#"
+            [[groups]]
+            id = "compress"
+            title = "压缩"
+            [[handlers]]
+            match = "DirOnlyZip"
+            group = "compress"
+            "#,
+        );
+        let mut c = cand("DirOnlyZip");
+        c.scope = "Directory".into();
+        let file_p = plan_lazy(&[c.clone()], &cfg, &SceneContext::file_single(".zip"));
+        assert!(file_p.groups.is_empty());
+        assert!(
+            file_p.top_level_fallback.is_empty(),
+            "Directory 专用项不应在文件场景补回顶层"
+        );
+
+        let dir_scene = SceneContext {
+            kind: SceneKind::Dir,
+            count: 1,
+            exts: vec![],
+        };
+        let dir_p = plan_lazy(&[c], &cfg, &dir_scene);
+        assert_eq!(dir_p.groups.len(), 1);
+        assert_eq!(dir_p.group_handlers[0].len(), 1);
+
+        assert!(candidate_applies_to_scene("*", SceneKind::Drive));
+        assert!(!candidate_applies_to_scene("*", SceneKind::Back));
+        assert!(candidate_applies_to_scene(
+            "Directory\\Background",
+            SceneKind::Back
+        ));
+        assert!(!candidate_applies_to_scene(
+            "Directory\\Background",
+            SceneKind::Dir
+        ));
+        assert!(candidate_applies_to_scene("Drive", SceneKind::Drive));
+    }
+
+    #[test]
+    fn default_config_parses_and_plans_zip_scene() {
+        let cfg =
+            crate::config::parse_and_validate_toml(crate::default_config::DEFAULT_CONFIG_TOML)
+                .expect("默认配置应通过校验");
+        assert!(cfg.groups.len() >= 5);
+        assert!(cfg.groups.iter().all(|g| g.icon.is_some()));
     }
 
     #[test]

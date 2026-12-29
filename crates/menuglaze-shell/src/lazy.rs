@@ -5,11 +5,14 @@
 //! - Shift / action="block"：首屏同步加载被 Blocked 跳过的项并直接插入顶层，功能与逃生舱完整保留。
 
 use crate::{hook, icons, registry};
-use menuglaze_core::config::{Config, Position};
+use menuglaze_core::config::{Config, GroupConfig, Position, RuleAction};
 use menuglaze_core::context::SceneContext;
-use menuglaze_core::lazy_plan::{desired_blocked_clsids, plan_lazy};
+use menuglaze_core::lazy_plan::{
+    candidate_applies_to_scene, desired_blocked_clsids, normalize_clsid, plan_lazy,
+};
+use menuglaze_core::planner::{plan_menu, CompiledConfig, MenuItemMeta, Placement};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use windows::core::{IUnknown, Interface, GUID, PCSTR, PWSTR};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -22,8 +25,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, InsertMenuItemW, RemoveMenu,
-    HMENU, MENUITEMINFOW, MFS_DEFAULT, MFT_SEPARATOR, MF_BYPOSITION, MIIM_BITMAP, MIIM_DATA,
-    MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU,
+    HMENU, MENUITEMINFOW, MFS_DEFAULT, MFT_OWNERDRAW, MFT_SEPARATOR, MF_BYPOSITION, MIIM_BITMAP,
+    MIIM_CHECKMARKS, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU,
 };
 
 /// 默认每个 handler 预留的命令 ID 跨度（在可用区间紧张时自动收缩）。
@@ -72,6 +75,15 @@ pub struct LazySession {
     pub live_handlers: Vec<Option<LiveHandler>>,
     pub groups: HashMap<usize, GroupRuntime>,
     pub reserved: u32,
+    /// 根菜单首帧前整理所需的上下文
+    pub cfg: Arc<Config>,
+    pub scene: SceneContext,
+    pub root_hmenu: usize,
+    pub root_arranged: bool,
+    /// 分组 id -> 子菜单 HMENU 值
+    pub group_submenus: HashMap<String, isize>,
+    /// 子菜单 HMENU 值 -> 其父菜单 HMENU 值（根分组为 root_hmenu）
+    pub group_parents: HashMap<usize, usize>,
 }
 
 impl Drop for LazySession {
@@ -324,8 +336,22 @@ pub fn query_context_menu(
     } else {
         Some(plan_lazy(&candidates, &cfg, &scene))
     };
+    // Shift 全量模式也只补回当前场景注册作用域匹配的 handler（不把 Directory 专用项塞到文件顶层）
+    let shift_clsids: Vec<String> = if is_shift {
+        desired_blocked_clsids(&candidates, &cfg)
+            .into_iter()
+            .filter(|cid| {
+                candidates.iter().any(|c| {
+                    normalize_clsid(&c.clsid) == *cid
+                        && candidate_applies_to_scene(&c.scope, scene.kind)
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let total_handlers = if is_shift {
-        desired_blocked_clsids(&candidates, &cfg).len()
+        shift_clsids.len()
     } else if let Some(p) = &plan {
         p.top_level_fallback.len() + p.group_handlers.iter().map(|v| v.len()).sum::<usize>()
     } else {
@@ -354,14 +380,19 @@ pub fn query_context_menu(
         live_handlers: Vec::new(),
         groups: HashMap::new(),
         reserved: 0,
+        cfg: cfg.clone(),
+        scene: scene.clone(),
+        root_hmenu: hmenu.0 as usize,
+        root_arranged: is_shift,
+        group_submenus: HashMap::new(),
+        group_parents: HashMap::new(),
     };
 
     if is_shift {
         // Shift 全量逃生舱：同步加载被 Blocked 跳过的扩展，直接插到顶层
         let start_pos_shift = indexmenu.min(unsafe { menu_item_count(hmenu) });
-        let clsids = desired_blocked_clsids(&candidates, &cfg);
         let mut pos = indexmenu;
-        for clsid in clsids {
+        for clsid in shift_clsids {
             let slot = session.alloc_slot();
             let cmd_first = idcmdfirst.saturating_add((slot as u32).saturating_mul(per_span));
             let cmd_last = cmd_first.saturating_add(per_span - 1);
@@ -432,69 +463,97 @@ pub fn query_context_menu(
         record_top_inserts(hmenu, s0, s1);
     }
 
-    // 3. 为存活分组创建 HMENU 与 LazySlot，按 Position 分块插入带图标分组项
-    let gcount = plan.groups.len();
-    let mut group_hmenus: Vec<HMENU> = vec![HMENU::default(); gcount];
-    for gi in 0..gcount {
+    // 3. 需要预先创建的分组 = plan 中有懒加载 handler 的分组 ∪ 被 [[rules]] Move 引用的分组（含祖先链）。
+    //    首帧前还会把命中的静态项搬进来并自底向上裁掉最终仍为空的组，不显示空壳。
+    let mut wanted_ids: HashSet<String> = plan.groups.iter().map(|g| g.id.clone()).collect();
+    for r in &cfg.rules {
+        if r.action == RuleAction::Move {
+            if let Some(gid) = &r.group {
+                wanted_ids.insert(gid.clone());
+            }
+        }
+    }
+    let mut parent_chain_changed = true;
+    while parent_chain_changed {
+        parent_chain_changed = false;
+        for g in &cfg.groups {
+            if wanted_ids.contains(&g.id) {
+                if let Some(pid) = &g.parent {
+                    if wanted_ids.insert(pid.clone()) {
+                        parent_chain_changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut group_hm_by_id: HashMap<String, HMENU> = HashMap::new();
+    for g in &cfg.groups {
+        if !wanted_ids.contains(&g.id) {
+            continue;
+        }
         let Ok(hm) = (unsafe { CreatePopupMenu() }) else {
             continue;
         };
-        group_hmenus[gi] = hm;
-        let slots: Vec<LazySlot> = plan.group_handlers[gi]
+        let handlers: Vec<LazySlot> = plan
+            .groups
             .iter()
-            .map(|c| LazySlot {
-                clsid: c.clsid.clone(),
-                slot: session.alloc_slot(),
+            .position(|pg| pg.id == g.id)
+            .map(|pi| {
+                plan.group_handlers[pi]
+                    .iter()
+                    .map(|c| LazySlot {
+                        clsid: c.clsid.clone(),
+                        slot: session.alloc_slot(),
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         session.groups.insert(
             hm.0 as usize,
             GroupRuntime {
-                handlers: slots,
+                handlers,
                 loaded: false,
             },
         );
+        session.group_submenus.insert(g.id.clone(), hm.0 as isize);
+        group_hm_by_id.insert(g.id.clone(), hm);
     }
 
     // 先挂嵌套子分组到父分组菜单内
-    for gi in 0..gcount {
-        if group_hmenus[gi].0.is_null() {
-            continue;
-        }
-        if let Some(p) = plan.groups[gi].parent {
-            let phm = group_hmenus[p];
-            if !phm.0.is_null() {
+    for g in &cfg.groups {
+        if let Some(pid) = &g.parent {
+            if let (Some(&chm), Some(&phm)) = (group_hm_by_id.get(&g.id), group_hm_by_id.get(pid)) {
                 let pos = unsafe { menu_item_count(phm) };
-                let icon = icons::menu_icon_for(plan.groups[gi].icon.as_deref());
-                insert_submenu_item(phm, pos, &plan.groups[gi].title, icon, group_hmenus[gi]);
+                let icon = icons::menu_icon_for(g.icon.as_deref());
+                insert_submenu_item(phm, pos, &g.title, icon, chm);
+                session.group_parents.insert(chm.0 as usize, phm.0 as usize);
             }
         }
     }
 
     // 顶层分组按 Top -> AfterOpen -> Bottom 顺序成块插入，每块上下各一条干净分隔线
     for position in [Position::Top, Position::AfterOpen, Position::Bottom] {
-        let indices: Vec<usize> = (0..gcount)
-            .filter(|&gi| {
-                plan.groups[gi].parent.is_none()
-                    && plan.groups[gi].position == position
-                    && !group_hmenus[gi].0.is_null()
+        let groups_for_pos: Vec<&GroupConfig> = cfg
+            .groups
+            .iter()
+            .filter(|g| {
+                group_hm_by_id.contains_key(&g.id) && g.parent.is_none() && g.position == position
             })
             .collect();
-        if indices.is_empty() {
+        if groups_for_pos.is_empty() {
             continue;
         }
         let base = compute_insertion_index(hmenu, position);
-        for (k, gi) in indices.iter().enumerate() {
-            let icon = icons::menu_icon_for(plan.groups[*gi].icon.as_deref());
-            insert_submenu_item(
-                hmenu,
-                base + k as u32,
-                &plan.groups[*gi].title,
-                icon,
-                group_hmenus[*gi],
-            );
+        for (k, g) in groups_for_pos.iter().enumerate() {
+            let hm = group_hm_by_id[&g.id];
+            let icon = icons::menu_icon_for(g.icon.as_deref());
+            insert_submenu_item(hmenu, base + k as u32, &g.title, icon, hm);
+            session
+                .group_parents
+                .insert(hm.0 as usize, hmenu.0 as usize);
         }
-        let n = indices.len() as u32;
+        let n = groups_for_pos.len() as u32;
         let total = unsafe { menu_item_count(hmenu) };
         if base + n < total && !is_separator_at(hmenu, base + n) {
             insert_separator(hmenu, base + n);
@@ -566,12 +625,248 @@ fn record_top_inserts(hmenu: HMENU, pos_start: u32, pos_end: u32) {
     LAST_TOP_INSERTS.with(|c| *c.borrow_mut() = (hmenu.0 as usize, wids));
 }
 
-/// 由 WH_CALLWNDPROC 钩子调用：当某懒加载分组子菜单首次收到 WM_INITMENUPOPUP 时即时加载其 handler。
+/// 读取菜单项文字；第二个返回值表示该项是否带可读文本（非分隔线/无字符串项）。
+unsafe fn read_menu_text(hmenu: HMENU, pos: u32) -> String {
+    let mut mii = MENUITEMINFOW {
+        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_STRING,
+        ..Default::default()
+    };
+    if GetMenuItemInfoW(hmenu, pos, true, &mut mii).is_err() {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (mii.cch as usize) + 2];
+    mii.cch = buf.len() as u32;
+    mii.dwTypeData = PWSTR(buf.as_mut_ptr());
+    if GetMenuItemInfoW(hmenu, pos, true, &mut mii).is_err() {
+        return String::new();
+    }
+    let len = (mii.cch as usize).min(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+/// 完整读取一个菜单项用于跨父菜单搬运：连同 fType/fState/wID/hSubMenu/hbmp*/dwItemData 与原字符串一起保留。
+/// 字符串缓冲区随返回值一起返回，InsertMenuItemW 调用期间保持存活。
+unsafe fn read_full_item(hmenu: HMENU, pos: u32) -> Option<(MENUITEMINFOW, Vec<u16>)> {
+    let base_mask = MIIM_FTYPE
+        | MIIM_STATE
+        | MIIM_ID
+        | MIIM_SUBMENU
+        | MIIM_CHECKMARKS
+        | MIIM_DATA
+        | MIIM_BITMAP;
+    let base = item_info(hmenu, pos, base_mask)?;
+    let is_sep = (base.fType.0 & MFT_SEPARATOR.0) != 0;
+    let owner_draw = (base.fType.0 & MFT_OWNERDRAW.0) != 0;
+    let mut full_mask = base_mask;
+    let mut buf: Vec<u16> = Vec::new();
+
+    if !is_sep && !owner_draw {
+        if let Some(tm) = item_info(hmenu, pos, MIIM_STRING) {
+            buf = vec![0u16; (tm.cch as usize) + 2];
+            let mut sm = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_STRING,
+                cch: buf.len() as u32,
+                dwTypeData: PWSTR(buf.as_mut_ptr()),
+                ..Default::default()
+            };
+            if GetMenuItemInfoW(hmenu, pos, true, &mut sm).is_ok() {
+                let n = (sm.cch as usize).min(buf.len());
+                buf.truncate(n);
+                buf.push(0);
+                full_mask |= MIIM_STRING;
+            } else {
+                buf.clear();
+            }
+        }
+    }
+
+    let mut out = base;
+    out.fMask = full_mask;
+    out.cch = 0;
+    out.dwTypeData = if (full_mask.0 & MIIM_STRING.0) != 0 {
+        PWSTR(buf.as_mut_ptr())
+    } else {
+        PWSTR::null()
+    };
+    Some((out, buf))
+}
+
+/// 在菜单窗口处理根菜单 WM_INITMENUPOPUP 之前执行（首帧前整理，零闪烁）：
+/// 1. 按 [[rules]] 对根菜单顶层静态项做 Move/Hide，Move 保留原 wID、图标、子菜单与状态（Explorer 原生命令执行不变）；
+/// 2. 清理各分组子菜单分隔线；
+/// 3. 自底向上裁剪最终为空的分组（既无子项又无待懒加载 handler），父菜单项一并移除并销毁其子菜单句柄；
+/// 4. 精修根菜单分隔线（折叠相邻、去首尾孤立）。
+fn arrange_root_menu(root: HMENU, cfg: &Config, scene: &SceneContext) {
+    unsafe {
+        let count = menu_item_count(root);
+        let mut metas = Vec::with_capacity(count as usize);
+        let mut flags = Vec::with_capacity(count as usize); // (is_sep, is_mg_group)
+
+        for i in 0..count {
+            let mii = item_info(root, i, MIIM_FTYPE | MIIM_ID | MIIM_SUBMENU | MIIM_DATA)
+                .unwrap_or_default();
+            let is_sep = (mii.fType.0 & MFT_SEPARATOR.0) != 0;
+            let is_mg = mii.dwItemData == MG_GROUP_MAGIC;
+            let title = if is_sep {
+                String::new()
+            } else {
+                read_menu_text(root, i)
+            };
+            metas.push(MenuItemMeta {
+                source_pos: i as usize,
+                command_id: mii.wID,
+                title,
+                is_separator: is_sep,
+                has_submenu: !mii.hSubMenu.0.is_null(),
+            });
+            flags.push((is_sep, is_mg));
+        }
+
+        if !metas.is_empty() {
+            let compiled = CompiledConfig::new(cfg);
+            let tplan = plan_menu(&metas, &compiled, scene, false);
+            let sub_map: HashMap<String, HMENU> = SESSION.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .map(|sess| {
+                        sess.group_submenus
+                            .iter()
+                            .map(|(k, &v)| (k.clone(), HMENU(v as *mut core::ffi::c_void)))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+
+            // 正序处理并用 removed_offset 补偿已移除项数，保证搬进同一分组的静态项维持原本先后顺序
+            let mut removed_offset: u32 = 0;
+            for i in 0..metas.len() {
+                if flags[i].0 || flags[i].1 {
+                    continue;
+                }
+                let pos = i as u32 - removed_offset;
+                match tplan.placements[i] {
+                    Placement::Keep => {}
+                    Placement::Hide => {
+                        if RemoveMenu(root, pos, MF_BYPOSITION).is_ok() {
+                            removed_offset += 1;
+                        }
+                    }
+                    Placement::MoveTo(gi) => {
+                        let Some(g) = tplan.groups.get(gi) else {
+                            continue;
+                        };
+                        let Some(&target_sub) = sub_map.get(&g.id) else {
+                            continue;
+                        };
+                        if target_sub.0.is_null() {
+                            continue;
+                        }
+                        if let Some((mut mii, mut str_buf)) = read_full_item(root, pos) {
+                            if RemoveMenu(root, pos, MF_BYPOSITION).is_ok() {
+                                mii.cch = 0;
+                                if (mii.fMask.0 & MIIM_STRING.0) != 0 {
+                                    mii.dwTypeData = PWSTR(str_buf.as_mut_ptr());
+                                } else {
+                                    mii.dwTypeData = PWSTR::null();
+                                }
+                                let dest_pos = menu_item_count(target_sub);
+                                if InsertMenuItemW(target_sub, dest_pos, true, &mii).is_ok() {
+                                    removed_offset += 1;
+                                } else if InsertMenuItemW(root, pos, true, &mii).is_err() {
+                                    removed_offset += 1; // 极端失败兜底也插不回时才算真移除
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for &sub in sub_map.values() {
+                tidy_submenu_separators(sub);
+            }
+
+            // 自底向上裁剪空分组（多轮直到没有可裁项，兼容多级嵌套）
+            for _round in 0..8 {
+                let mut to_remove: Vec<(usize, usize)> = Vec::new();
+                SESSION.with(|s| {
+                    let b = s.borrow();
+                    if let Some(sess) = b.as_ref() {
+                        for (&hm_ptr, gr) in &sess.groups {
+                            let sub = HMENU(hm_ptr as *mut core::ffi::c_void);
+                            if gr.handlers.is_empty() && menu_item_count(sub) == 0 {
+                                let parent_raw = sess
+                                    .group_parents
+                                    .get(&hm_ptr)
+                                    .copied()
+                                    .unwrap_or(root.0 as usize);
+                                to_remove.push((hm_ptr, parent_raw));
+                            }
+                        }
+                    }
+                });
+                if to_remove.is_empty() {
+                    break;
+                }
+                SESSION.with(|s| {
+                    let mut b = s.borrow_mut();
+                    if let Some(sess) = b.as_mut() {
+                        for (hm_ptr, parent_raw) in to_remove {
+                            let sub = HMENU(hm_ptr as *mut core::ffi::c_void);
+                            let parent = HMENU(parent_raw as *mut core::ffi::c_void);
+                            let mut found_pos: Option<u32> = None;
+                            for p in 0..menu_item_count(parent) {
+                                if let Some(pm) = item_info(parent, p, MIIM_SUBMENU) {
+                                    if pm.hSubMenu.0 == sub.0 {
+                                        found_pos = Some(p);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(p) = found_pos {
+                                let _ = RemoveMenu(parent, p, MF_BYPOSITION);
+                            }
+                            let _ = DestroyMenu(sub);
+                            sess.groups.remove(&hm_ptr);
+                            sess.group_parents.remove(&hm_ptr);
+                            sess.group_submenus.retain(|_, v| *v as usize != hm_ptr);
+                        }
+                    }
+                });
+            }
+        }
+
+        tidy_submenu_separators(root);
+    }
+}
+
+/// 若根菜单首帧整理尚未执行且当前弹出的是根菜单或某个分组子菜单，则先执行一次根菜单整理。
+fn ensure_root_arranged(hmenu: HMENU) {
+    let target = SESSION.with(|s| {
+        let mut b = s.borrow_mut();
+        let sess = b.as_mut()?;
+        let hm_raw = hmenu.0 as usize;
+        if !sess.root_arranged && (sess.root_hmenu == hm_raw || sess.groups.contains_key(&hm_raw)) {
+            sess.root_arranged = true;
+            Some((sess.root_hmenu, sess.cfg.clone(), sess.scene.clone()))
+        } else {
+            None
+        }
+    });
+    if let Some((root_raw, cfg, scene)) = target {
+        BUSY.with(|b| b.set(true));
+        arrange_root_menu(HMENU(root_raw as *mut core::ffi::c_void), &cfg, &scene);
+        BUSY.with(|b| b.set(false));
+    }
+}
+
+/// 由 WH_CALLWNDPROC 钩子调用：根菜单首帧先整理静态归类与空组裁剪；分组子菜单首次展开时即时懒加载 handler。
 pub fn on_init_menu_popup(hmenu: HMENU) {
-    let already = BUSY.with(|b| b.get());
-    if already {
+    if BUSY.with(|b| b.get()) {
         return;
     }
+    ensure_root_arranged(hmenu);
 
     // 从 TLS 摘出本次填充所需的上下文（立即置 loaded 防重入，外部 COM 调用前释放 borrow）
     let extracted = SESSION.with(|s| {
@@ -610,6 +905,12 @@ pub fn on_init_menu_popup(hmenu: HMENU) {
 
     BUSY.with(|b| b.set(true));
     let mut loaded_icms: Vec<(usize, IContextMenu)> = Vec::new();
+
+    // 若分组内已通过 [[rules]] 归入静态项，则在静态项与懒加载项之间加一条分隔线（tidy 会自动合并/去尾）
+    let existing_cnt = unsafe { menu_item_count(hmenu) };
+    if existing_cnt > 0 && !handlers.is_empty() {
+        insert_separator(hmenu, existing_cnt);
+    }
 
     for (clsid, slot) in &handlers {
         if let Some(icm) =
@@ -757,7 +1058,9 @@ pub fn handle_menu_msg2(
 mod tests {
     use super::*;
     use windows::core::PCWSTR;
-    use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, SetMenuDefaultItem, MF_STRING};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, SetMenuDefaultItem, SetMenuItemInfoW, MF_STRING,
+    };
 
     fn append_text(hmenu: HMENU, text: &str, id: usize) {
         let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -844,6 +1147,162 @@ mod tests {
             remove_existing_mg_groups(hm); // 幂等
             assert_eq!(top_titles(hm), vec!["7-Zip", "Bandizip"]);
             DestroyMenu(hm).unwrap();
+        }
+    }
+
+    #[test]
+    fn arrange_root_moves_preserving_ids_and_prunes_empty_groups() {
+        unsafe {
+            let root = CreatePopupMenu().unwrap();
+            append_text(root, "打开(&O)", 1);
+            SetMenuDefaultItem(root, 0, 1).unwrap();
+            append_sep(root);
+
+            // 静态普通项（要带原生 wID）
+            append_text(root, "上传到夸克网盘", 555);
+            // 静态带子菜单项（带子菜单句柄 + wID）
+            let sub_tool = CreatePopupMenu().unwrap();
+            append_text(sub_tool, "子命令A", 556);
+            insert_submenu_item(root, menu_item_count(root), "分享到测试群", None, sub_tool);
+            // 找到它的位置改成非 MG_GROUP_MAGIC（模拟原生项）
+            let n = menu_item_count(root);
+            let mii = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_DATA,
+                dwItemData: 0,
+                ..Default::default()
+            };
+            SetMenuItemInfoW(root, n - 1, true, &mii).unwrap();
+            // 用菜单文字 “分享到测试群” 对应的默认 wID 检查（InsertMenuItemW 默认 wID=0 时系统分配内部 ID）
+            let mut wm = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_ID,
+                ..Default::default()
+            };
+            GetMenuItemInfoW(root, n - 1, true, &mut wm).unwrap();
+            let expected_sub_id = wm.wID;
+
+            // 根菜单放分组项
+            let sub_cloud = CreatePopupMenu().unwrap();
+            insert_submenu_item(root, menu_item_count(root), "网盘与同步", None, sub_cloud);
+            let sub_empty = CreatePopupMenu().unwrap();
+            insert_submenu_item(root, menu_item_count(root), "空分组壳", None, sub_empty);
+            let sub_lazy = CreatePopupMenu().unwrap();
+            insert_submenu_item(root, menu_item_count(root), "懒加载分组", None, sub_lazy);
+            append_sep(root);
+            append_sep(root);
+
+            let cfg = Arc::new(
+                menuglaze_core::config::parse_and_validate_toml(
+                    r##"
+                    [[groups]]
+                    id = "cloud"
+                    title = "网盘与同步"
+                    [[groups]]
+                    id = "empty"
+                    title = "空分组壳"
+                    [[groups]]
+                    id = "lazy"
+                    title = "懒加载分组"
+                    [[rules]]
+                    match = "*上传到*网盘*|*分享到测试群*|*空分组壳*"
+                    action = "move"
+                    group = "cloud"
+                    "##,
+                )
+                .unwrap(),
+            );
+            // 注意：上面规则故意写了 *空分组壳*，验证 MG_GROUP_MAGIC 分组项自身绝不被搬走！
+
+            let mut groups = HashMap::new();
+            groups.insert(
+                sub_cloud.0 as usize,
+                GroupRuntime {
+                    handlers: Vec::new(),
+                    loaded: false,
+                },
+            );
+            groups.insert(
+                sub_empty.0 as usize,
+                GroupRuntime {
+                    handlers: Vec::new(),
+                    loaded: false,
+                },
+            );
+            groups.insert(
+                sub_lazy.0 as usize,
+                GroupRuntime {
+                    handlers: vec![LazySlot {
+                        clsid: "{00000000-0000-0000-0000-000000000099}".into(),
+                        slot: 0,
+                    }],
+                    loaded: false,
+                },
+            );
+            let mut group_submenus = HashMap::new();
+            group_submenus.insert("cloud".to_string(), sub_cloud.0 as isize);
+            group_submenus.insert("empty".to_string(), sub_empty.0 as isize);
+            group_submenus.insert("lazy".to_string(), sub_lazy.0 as isize);
+            let mut group_parents = HashMap::new();
+            for hm in [sub_cloud, sub_empty, sub_lazy] {
+                group_parents.insert(hm.0 as usize, root.0 as usize);
+            }
+
+            SESSION.with(|s| {
+                *s.borrow_mut() = Some(LazySession {
+                    pidl_folder: PidlGuard(std::ptr::null_mut()),
+                    pdtobj: None,
+                    hkey_progid: HKEY::default(),
+                    uflags: 0,
+                    idcmdfirst: 0x4000,
+                    per_span: 512,
+                    next_slot: 1,
+                    live_handlers: vec![None],
+                    groups,
+                    reserved: 512,
+                    cfg: cfg.clone(),
+                    scene: SceneContext::file_single(".zip"),
+                    root_hmenu: root.0 as usize,
+                    root_arranged: true,
+                    group_submenus,
+                    group_parents,
+                });
+            });
+
+            arrange_root_menu(root, &cfg, &SceneContext::file_single(".zip"));
+
+            let titles = top_titles(root);
+            assert_eq!(
+                titles,
+                vec!["打开(&O)", "网盘与同步", "懒加载分组"],
+                "空分组应被裁掉，分组项不被自身规则搬走，未命中项不动"
+            );
+            // cloud 子菜单里有 2 个静态搬入项且 wID/hSubMenu 原样保留
+            let cloud_titles = top_titles(sub_cloud);
+            assert_eq!(cloud_titles, vec!["上传到夸克网盘", "分享到测试群"]);
+            let cnt_cloud = menu_item_count(sub_cloud);
+            let mut found_555 = false;
+            let mut found_777_sub = false;
+            for i in 0..cnt_cloud {
+                let m = item_info(sub_cloud, i, MIIM_ID | MIIM_SUBMENU).unwrap();
+                if m.wID == 555 {
+                    found_555 = true;
+                }
+                if m.wID == expected_sub_id && m.hSubMenu.0 == sub_tool.0 {
+                    found_777_sub = true;
+                }
+            }
+            assert!(found_555 && found_777_sub, "wID 或子菜单句柄未保留");
+            // session.groups 中 empty 已移除，lazy 保留
+            SESSION.with(|s| {
+                let b = s.borrow();
+                let sess = b.as_ref().unwrap();
+                assert_eq!(sess.groups.len(), 2);
+            });
+
+            SESSION.with(|s| *s.borrow_mut() = None);
+            // root 销毁会连同当前挂在 root 上的子菜单句柄一起清理
+            DestroyMenu(root).unwrap();
         }
     }
 
